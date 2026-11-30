@@ -69,7 +69,8 @@ public:
   void SetScalingMethod(SCALINGMETHOD method);
   void SetStretchMode(STRETCHMODE stretchMode);
   void SetRenderRotation(unsigned int rotationDegCCW);
-  void SetShaderPreset(const std::string& presetPath);
+  void SetShaderPreset(const std::string& presetPath, unsigned int revision = 0);
+  void SetShaderParameters(const SHADER::ShaderParameterMap& parameters);
 
   /*!
    * \brief True if the renderer can draw frames for an HDR10 output
@@ -142,6 +143,7 @@ protected:
   std::unique_ptr<SHADER::IShaderPreset> m_shaderPreset;
 
   bool m_bShadersNeedUpdate = true;
+  bool m_bShaderParametersNeedUpdate = false;
   bool m_bUseShaderPreset = false;
 
 private:

@@ -52,6 +52,11 @@ bool CRPBaseRenderer::IsCompatible(const CRenderVideoSettings& settings) const
   if (!shaderPreset.empty() && settings.GetShaderPreset() != shaderPreset)
     return false;
 
+  // A preset whose file changed needs a renderer that reads it again
+  if (!shaderPreset.empty() &&
+      settings.GetShaderPresetRevision() != m_renderSettings.VideoSettings().GetShaderPresetRevision())
+    return false;
+
   return true;
 }
 
@@ -176,12 +181,22 @@ void CRPBaseRenderer::SetRenderRotation(unsigned int rotationDegCCW)
   m_renderSettings.VideoSettings().SetRenderRotation(rotationDegCCW);
 }
 
-void CRPBaseRenderer::SetShaderPreset(const std::string& presetPath)
+void CRPBaseRenderer::SetShaderPreset(const std::string& presetPath, unsigned int revision)
 {
   if (presetPath != m_renderSettings.VideoSettings().GetShaderPreset())
   {
     m_renderSettings.VideoSettings().SetShaderPreset(presetPath);
     m_bShadersNeedUpdate = true;
+  }
+  m_renderSettings.VideoSettings().SetShaderPresetRevision(revision);
+}
+
+void CRPBaseRenderer::SetShaderParameters(const SHADER::ShaderParameterMap& parameters)
+{
+  if (parameters != m_renderSettings.VideoSettings().GetShaderParameters())
+  {
+    m_renderSettings.VideoSettings().SetShaderParameters(parameters);
+    m_bShaderParametersNeedUpdate = true;
   }
 }
 
@@ -297,6 +312,14 @@ void CRPBaseRenderer::UpdateShaders()
       m_bUseShaderPreset =
           m_shaderPreset->SetShaderPreset(m_renderSettings.VideoSettings().GetShaderPreset());
     m_bShadersNeedUpdate = false;
+    m_bShaderParametersNeedUpdate = true;
+  }
+
+  if (m_bShaderParametersNeedUpdate)
+  {
+    if (m_shaderPreset)
+      m_shaderPreset->SetParameterValues(m_renderSettings.VideoSettings().GetShaderParameters());
+    m_bShaderParametersNeedUpdate = false;
   }
 }
 
