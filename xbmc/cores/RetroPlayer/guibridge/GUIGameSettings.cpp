@@ -66,6 +66,8 @@ void CGUIGameSettings::UpdateSettings()
 
   // Save settings for renderer
   m_renderSettings.VideoSettings().SetVideoFilter(videoFilter);
+  m_renderSettings.VideoSettings().SetShaderParameters(m_guiSettings.ShaderParameters());
+  m_renderSettings.VideoSettings().SetShaderPresetRevision(m_guiSettings.VideoFilterRevision());
   m_renderSettings.VideoSettings().SetRenderStretchMode(stretchMode);
   m_renderSettings.VideoSettings().SetRenderRotation(rotationDegCCW);
 }

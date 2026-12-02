@@ -941,7 +941,9 @@ std::shared_ptr<CRPBaseRenderer> CRPRenderManager::GetRendererForSettings(
     renderer->SetScalingMethod(effectiveRenderSettings.VideoSettings().GetScalingMethod());
     renderer->SetStretchMode(effectiveRenderSettings.VideoSettings().GetRenderStretchMode());
     renderer->SetRenderRotation(effectiveRenderSettings.VideoSettings().GetRenderRotation());
-    renderer->SetShaderPreset(effectiveRenderSettings.VideoSettings().GetShaderPreset());
+    renderer->SetShaderPreset(effectiveRenderSettings.VideoSettings().GetShaderPreset(),
+                              effectiveRenderSettings.VideoSettings().GetShaderPresetRevision());
+    renderer->SetShaderParameters(effectiveRenderSettings.VideoSettings().GetShaderParameters());
   }
 
   return renderer;
