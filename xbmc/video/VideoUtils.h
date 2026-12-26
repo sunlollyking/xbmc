@@ -41,14 +41,6 @@ std::string FindTrailer(const CFileItem& item,
                         bool movieFolder,
                         KODI::REGEXP::RegExpCache* cache = nullptr);
 
-/*! \brief Whether a movie has a folder of its own: its source has movies in separate folders, and it
- *         isn't in the source's root. A disc's is that of its file, not of its playlist.
- *  \param[in] database an open video database
- *  \param[in] videoPath the path of the movie's video
- *  \return true if the movie has a folder of its own
- */
-bool HasMovieFolder(CVideoDatabase& database, const std::string& videoPath);
-
 /*!
  \brief Check whether an item is an optical media folder or its parent.
   This will return the non-empty path to the playable entry point of the media
@@ -106,6 +98,16 @@ bool IsAutoPlayNextItem(const std::string& content);
   type.
   */
 bool IsPlotHidden(const CVideoInfoTag& tag);
+
+/*! \brief Whether the user may mark \p item watched or, with \p watched false, unwatched.
+  \param item [in] the item to check
+  \param watched [in] the watched state to change to
+  */
+bool CanMarkWatched(const CFileItem& item, bool watched);
+
+/*! \brief Whether the user may reset the resume point of \p item.
+  */
+bool CanResetResumePoint(const CFileItem& item);
 
 /*!
  \brief Set the episode count properties of a show or season item.
@@ -181,6 +183,17 @@ ResumeInformation GetItemResumeInformation(const CFileItem& item);
 std::shared_ptr<CFileItem> LoadVideoFilesFolderInfo(const CFileItem& folder);
 
 /*!
+ \brief A refresh adds a library item again with a new id, which its videodb:// path holds
+ \param item the refreshed item
+ \param oldDbId the item's id before the refresh
+ \param oldShowId the id of a season's show before the refresh
+ \return a copy of the item under the path of its new id, or the item if its path keeps no id
+ */
+std::shared_ptr<CFileItem> UpdateMediaId(const std::shared_ptr<CFileItem>& item,
+                                         int oldDbId,
+                                         int oldShowId = -1);
+
+/*!
  \brief Reduce an edition name to its lower case words, so that two can be compared regardless of
  the punctuation and separators a filesystem allows (ex. "Director's Cut" vs "Directors.Cut").
  Apostrophes are dropped and every other punctuation character becomes a word separator. Non-ascii
@@ -242,19 +255,15 @@ int SaveDiscPlaylistToLibrary(const CFileItem& item,
 bool SaveDiscPlaylist(CFileItem& item);
 
 /*!
- * \brief Announce a change of a file's play count as Files.OnPlayCountChanged, for any file in or
- * outside the library, so that e.g. the add-on whose plugin item it is can react.
- * \param[in] file The file. Its credentials are not announced.
- * \param[in] playCount The new play count
+ \brief Flag a library item that is still stored as its disc (BDMV folder or image), as a library
+ scanned before playlists were picked at scan time holds it, to be stored as the main title picked
+ for it when playback ends. That is what a scan stores now. The pick also points the paths in the
+ tag at the playlist, so CSaveFileState::DoWork() cannot tell from them that the stored file
+ differs.
+ \param item [in,out] The item, already pointed at the playlist picked
+ \param pathBeforePick [in] The item's dynamic path before the playlist was picked
+ \return True if the item was flagged
  */
-void AnnouncePlayCountChanged(const std::string& file, int playCount);
-
-/*!
- * \brief Announce a change of a file's resume point as Files.OnResumePointChanged, for any file in
- * or outside the library, so that e.g. the add-on whose plugin item it is can react.
- * \param[in] file The file. Its credentials are not announced.
- * \param[in] resumePoint The new resume point, at 0 seconds if it was reset
- */
-void AnnounceResumePointChanged(const std::string& file, const CBookmark& resumePoint);
+bool FlagMainTitleToSave(CFileItem& item, const std::string& pathBeforePick);
 
 } // namespace KODI::VIDEO::UTILS

@@ -11,8 +11,13 @@
 #include "addons/addoninfo/AddonInfo.h"
 #include "addons/addoninfo/AddonInfoBuilder.h"
 #include "addons/addoninfo/AddonType.h"
+#include "language/Language.h"
+#include "language/LanguageTag.h"
 #include "utils/XBMCTinyXML2.h"
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 
@@ -62,6 +67,26 @@ AddonInfoPtr GenerateWithLibrary(const std::string& libraryName)
        provider-name="Team Kodi">
   <extension point="xbmc.python.module" library=")xml" +
                           libraryName + R"xml("/>
+  <extension point="kodi.addon.metadata">
+    <platform>all</platform>
+  </extension>
+</addon>
+)xml";
+
+  CXBMCTinyXML2 doc;
+  EXPECT_TRUE(doc.Parse(xml));
+  return CAddonInfoBuilder::Generate(doc.RootElement(), RepositoryDirInfo{});
+}
+
+AddonInfoPtr GenerateLanguagePack(const std::string& locale)
+{
+  const std::string xml = R"xml(
+<addon id="resource.language.test"
+       name="Test"
+       version="1.0.0"
+       provider-name="Team Kodi">
+  <extension point="kodi.resource.language" locale=")xml" +
+                          locale + R"xml("/>
   <extension point="kodi.addon.metadata">
     <platform>all</platform>
   </extension>
@@ -176,6 +201,22 @@ TEST_F(TestAddonInfoBuilder, BinaryDetection_RejectsNonSharedLibrary)
   EXPECT_FALSE(GenerateWithLibrary("default.py")->IsBinary());
 }
 
+TEST_F(TestAddonInfoBuilder, TestGenerate_DBEntry_Languages)
+{
+  // Repository content is built from the database, where the languages an addon.xml stated
+  // survive only as extrainfo, so they have to come back as languages from there too
+  CAddonInfoBuilderFromDB builder;
+  builder.SetId("video.blablabla.org");
+  InfoMap extrainfo;
+  extrainfo["language"] = "en_GB de nolanguage";
+  builder.SetExtrainfo(extrainfo);
+
+  const AddonInfoPtr addon = builder.get();
+  ASSERT_EQ(addon->Languages().size(), 2u);
+  EXPECT_EQ(addon->Languages()[0].ToString(), "en-GB");
+  EXPECT_EQ(addon->Languages()[1].ToString(), "de");
+}
+
 TEST_F(TestAddonInfoBuilder, TestGenerate_DBEntry)
 {
   CAddonInfoBuilderFromDB builder;
@@ -214,4 +255,102 @@ TEST_F(TestAddonInfoBuilder, TestGenerate_DBEntry)
   auto info = addon->ExtraInfo().find("language");
   ASSERT_NE(info, addon->ExtraInfo().end());
   EXPECT_EQ(info->second, "marsian");
+}
+
+TEST_F(TestAddonInfoBuilder, ALanguagePackMustNameItsLanguage)
+{
+  EXPECT_NE(nullptr, GenerateLanguagePack("en_GB"));
+  EXPECT_NE(nullptr, GenerateLanguagePack("pt-BR"));
+
+  EXPECT_EQ(nullptr, GenerateLanguagePack("en_UK"));
+  EXPECT_EQ(nullptr, GenerateLanguagePack("not a language"));
+  EXPECT_EQ(nullptr, GenerateLanguagePack(""));
+}
+
+TEST_F(TestAddonInfoBuilder, ATranslationInNoLanguageIsIgnored)
+{
+  const std::string xml = R"xml(
+<addon id="plugin.test" name="Test" version="1.0.0" provider-name="Team Kodi">
+  <extension point="xbmc.python.pluginsource" library="default.py"/>
+  <extension point="kodi.addon.metadata">
+    <summary lang="not a language">Lost</summary>
+    <description lang="de_DE">Deutsch</description>
+    <platform>all</platform>
+  </extension>
+</addon>
+)xml";
+
+  CXBMCTinyXML2 doc;
+  ASSERT_TRUE(doc.Parse(xml));
+  const AddonInfoPtr addon{CAddonInfoBuilder::Generate(doc.RootElement(), RepositoryDirInfo{})};
+  ASSERT_NE(nullptr, addon);
+
+  EXPECT_EQ("", addon->Summary());
+  EXPECT_EQ("Deutsch", addon->Description());
+}
+
+TEST_F(TestAddonInfoBuilder, EnglishIsTheFallbackHoweverItsKeyIsSpelled)
+{
+  using KODI::LANGUAGE::CLanguage;
+  using KODI::LANGUAGE::CLanguageTag;
+
+  const CLanguageTag previous{CLanguage::GetInstance().UI()};
+  CLanguage::GetInstance().SetUI(CLanguageTag::Parse("fr"));
+
+  for (const std::string english : {"en_GB", "en-GB", "en_gb"})
+  {
+    const std::string xml = R"xml(
+<addon id="plugin.test" name="Test" version="1.0.0" provider-name="Team Kodi">
+  <extension point="xbmc.python.pluginsource" library="default.py"/>
+  <extension point="kodi.addon.metadata">
+    <summary lang="de_DE">Deutsch</summary>
+    <summary lang=")xml" + english +
+                            R"xml(">English</summary>
+    <platform>all</platform>
+  </extension>
+</addon>
+)xml";
+
+    CXBMCTinyXML2 doc;
+    EXPECT_TRUE(doc.Parse(xml));
+    const AddonInfoPtr addon{CAddonInfoBuilder::Generate(doc.RootElement(), RepositoryDirInfo{})};
+    EXPECT_NE(nullptr, addon);
+    if (addon)
+    {
+      EXPECT_EQ("English", addon->Summary()) << english;
+    }
+  }
+
+  CLanguage::GetInstance().SetUI(previous);
+}
+
+TEST_F(TestAddonInfoBuilder, AScraperLibraryHasARemovedType)
+{
+  namespace fs = std::filesystem;
+
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path root =
+      fs::temp_directory_path() / ("kodi-test-addoninfo-" + std::to_string(stamp));
+  ASSERT_TRUE(fs::create_directories(root));
+
+  const auto writeAddon = [&root](const std::string& id, const std::string& point)
+  {
+    fs::create_directories(root / id);
+    std::ofstream(root / id / "addon.xml")
+        << "<addon id=\"" << id << "\" name=\"Test\" version=\"1.0.0\" provider-name=\"Team Kodi\">"
+        << "<extension point=\"" << point << "\" library=\"lib.xml\"/>"
+        << "<extension point=\"xbmc.addon.metadata\"><platform>all</platform></extension>"
+        << "</addon>";
+    return (root / id).string();
+  };
+
+  const std::string library = writeAddon("metadata.common.test", "xbmc.metadata.scraper.library");
+  const std::string plugin = writeAddon("plugin.test", "xbmc.python.pluginsource");
+
+  EXPECT_EQ(nullptr, CAddonInfoBuilder::Generate(library));
+  EXPECT_TRUE(CAddonInfoBuilder::HasRemovedType(library));
+  EXPECT_FALSE(CAddonInfoBuilder::HasRemovedType(plugin));
+  EXPECT_FALSE(CAddonInfoBuilder::HasRemovedType((root / "missing").string()));
+
+  fs::remove_all(root);
 }

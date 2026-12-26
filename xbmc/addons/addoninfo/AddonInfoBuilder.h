@@ -9,8 +9,8 @@
 #pragma once
 
 #include "addons/IAddon.h"
+#include "addons/addoninfo/AddonInfo.h"
 #include "utils/Artwork.h"
-#include "utils/Locale.h"
 
 #include <map>
 #include <memory>
@@ -49,6 +49,11 @@ public:
   static AddonInfoPtr Generate(IAddon& addon);
 
   /*!
+   * @brief Whether the add-on at the given path provides an add-on type Kodi no longer has.
+   */
+  static bool HasRemovedType(const std::string& addonPath);
+
+  /*!
     * @brief Parts used from CAddonDatabase
     */
   //@{
@@ -73,7 +78,8 @@ private:
   static bool ParseXMLExtension(CAddonExtensions& addonExt, const tinyxml2::XMLElement* element);
   static bool GetTextList(const tinyxml2::XMLElement* element,
                           const std::string& tag,
-                          CLocale::LocalizedStringsMap& translatedValues);
+                          LocalizedStringsMap& translatedValues,
+                          const std::string& addonId);
   static const char* GetPlatformLibraryName(const tinyxml2::XMLElement* element);
   static bool PlatformSupportsAddon(const AddonInfoPtr& addon);
 };

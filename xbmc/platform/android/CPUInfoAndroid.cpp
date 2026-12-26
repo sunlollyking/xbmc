@@ -9,7 +9,6 @@
 #include "CPUInfoAndroid.h"
 
 #include "URL.h"
-#include "utils/StringUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -19,8 +18,12 @@
 #include <string>
 #include <vector>
 
-#include <cpu-features.h>
+#if defined(__arm__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 #include <dirent.h>
+#include <sys/auxv.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -33,35 +36,26 @@ CCPUInfoAndroid::CCPUInfoAndroid()
   : m_posixFile(std::make_unique<CPosixFile>()),
     m_clockTicks(sysconf(_SC_CLK_TCK))
 {
-  if (m_posixFile && m_posixFile->Open(CURL("/proc/cpuinfo")))
+  std::ifstream cpuInfo("/proc/cpuinfo");
+  for (std::string line; std::getline(cpuInfo, line);)
   {
-    std::array<char, 2048> buffer = {};
+    if (line.find("vendor_id") != std::string::npos)
+      m_cpuVendor = line.substr(line.find(':') + 2);
 
-    if (0 < m_posixFile->Read(buffer.data(), buffer.size()))
-    {
-      for (const auto& line : StringUtils::Split(buffer.data(), '\n'))
-      {
-        if (line.find("vendor_id") != std::string::npos)
-          m_cpuVendor = line.substr(line.find(':') + 2);
+    else if (line.find("model name") != std::string::npos)
+      m_cpuModel = line.substr(line.find(':') + 2);
 
-        else if (line.find("model name") != std::string::npos)
-          m_cpuModel = line.substr(line.find(':') + 2);
+    else if (line.find("BogoMIPS") != std::string::npos)
+      m_cpuBogoMips = line.substr(line.find(':') + 2);
 
-        else if (line.find("BogoMIPS") != std::string::npos)
-          m_cpuBogoMips = line.substr(line.find(':') + 2);
+    else if (line.find("Hardware") != std::string::npos)
+      m_cpuHardware = line.substr(line.find(':') + 2);
 
-        else if (line.find("Hardware") != std::string::npos)
-          m_cpuHardware = line.substr(line.find(':') + 2);
+    else if (line.find("Serial") != std::string::npos)
+      m_cpuSerial = line.substr(line.find(':') + 2);
 
-        else if (line.find("Serial") != std::string::npos)
-          m_cpuSerial = line.substr(line.find(':') + 2);
-
-        else if (line.find("Revision") != std::string::npos)
-          m_cpuRevision = line.substr(line.find(':') + 2);
-      }
-    }
-
-    m_posixFile->Close();
+    else if (line.find("Revision") != std::string::npos)
+      m_cpuRevision = line.substr(line.find(':') + 2);
   }
 
   m_cpuCount = GetCPUCount();
@@ -192,19 +186,19 @@ int CCPUInfoAndroid::GetCPUCount()
   static int count = -1;
 
   if (count == -1)
-    count = android_getCpuCount();
+    count = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
 
   return count;
 }
 
 bool CCPUInfoAndroid::HasNeon()
 {
-  // All ARMv8-based devices support Neon - https://developer.android.com/ndk/guides/cpu-arm-neon
-  if (android_getCpuFamily() == ANDROID_CPU_FAMILY_ARM64)
-    return true;
-
-  if (android_getCpuFamily() == ANDROID_CPU_FAMILY_ARM)
-    return ((android_getCpuFeatures() & ANDROID_CPU_ARM_FEATURE_NEON) != 0);
-
+#if defined(__aarch64__)
+  // All ARMv8-based devices support Neon
+  return true;
+#elif defined(__arm__)
+  return (getauxval(AT_HWCAP) & HWCAP_NEON) != 0;
+#else
   return false;
+#endif
 }

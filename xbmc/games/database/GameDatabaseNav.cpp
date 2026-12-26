@@ -20,7 +20,9 @@
 #include "games/library/GameNameParser.h"
 #include "games/tags/GameInfoTag.h"
 #include "guilib/GUIListItem.h"
-#include "playlists/SmartPlayList.h"
+#include "media/LibraryQuery.h"
+#include "media/LibraryQueryType.h"
+#include "media/MediaSection.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/Settings.h"
@@ -63,8 +65,8 @@ bool ShowDerivedGames()
 std::string DisplayTitle(const CGameInfoTag& game, const dbiplus::sql_record* record)
 {
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  const auto style = static_cast<TitleStyle>(
-      settings ? settings->GetInt(SETTING_GAMELIBRARY_TITLESTYLE) : 0);
+  const auto style =
+      static_cast<TitleStyle>(settings ? settings->GetInt(SETTING_GAMELIBRARY_TITLESTYLE) : 0);
   switch (style)
   {
     case TitleStyle::ORIGINAL:
@@ -211,6 +213,15 @@ void SetTimeToBeatProperties(CFileItem& item, const GameTimeToBeat& time)
 }
 } // namespace
 
+std::string CGameDatabase::ChildPath(const std::string& base, const std::string& child)
+{
+  // The playlist a listing was narrowed by stays on the paths inside it
+  const size_t options = base.find('?');
+  std::string path = base.substr(0, options);
+  URIUtils::AddSlashAtEnd(path);
+  return path + child + "/" + (options == std::string::npos ? "" : base.substr(options));
+}
+
 bool CGameDatabase::GetFilter(CDbUrl& dbUrl, Filter& filter, SortDescription& sorting)
 {
   if (!dbUrl.IsValid() || dbUrl.GetType() != "games")
@@ -298,11 +309,11 @@ bool CGameDatabase::GetFilter(CGameDbUrl& url, Filter& filter, SortDescription& 
     filter.AppendWhere(PrepareSQL("game_view.playersMax = %i", static_cast<int>(v->asInteger())));
   if (const CVariant* v = option("region"))
   {
-    filter.AppendWhere(PrepareSQL(
-        "EXISTS (SELECT 1 FROM gamerelease r JOIN release_region rr ON rr.idRelease = "
-        "r.idRelease JOIN region ON region.idRegion = rr.idRegion WHERE r.idGame = "
-        "game_view.idGame AND region.code = '%s')",
-        v->asString().c_str()));
+    filter.AppendWhere(
+        PrepareSQL("EXISTS (SELECT 1 FROM gamerelease r JOIN release_region rr ON rr.idRelease = "
+                   "r.idRelease JOIN region ON region.idRegion = rr.idRegion WHERE r.idGame = "
+                   "game_view.idGame AND region.code = '%s')",
+                   v->asString().c_str()));
   }
   if (const CVariant* v = option("agerating"))
     filter.AppendWhere(GameAgeSQL() + PrepareSQL(" = %i", static_cast<int>(v->asInteger())));
@@ -401,9 +412,8 @@ bool CGameDatabase::GetFilter(CGameDbUrl& url, Filter& filter, SortDescription& 
   // Showing hacks and homebrew adds those two; a BIOS set, an application or a
   // machine that is not a video game is not listed among games either way
   if (option("category") == nullptr)
-    filter.AppendWhere(derivedShown
-                           ? "game_view.category IN ('retail', 'demo', 'hack', 'homebrew')"
-                           : "game_view.category IN ('retail', 'demo')");
+    filter.AppendWhere(derivedShown ? "game_view.category IN ('retail', 'demo', 'hack', 'homebrew')"
+                                    : "game_view.category IN ('retail', 'demo')");
 
   filter.AppendWhere("game_view.hidden = 0");
 
@@ -414,24 +424,19 @@ bool CGameDatabase::GetFilter(CGameDbUrl& url, Filter& filter, SortDescription& 
     if (value == nullptr)
       continue;
 
-    PLAYLIST::CSmartPlaylist xsp;
+    MEDIA::CLibraryQuery xsp;
     if (!xsp.LoadFromJson(value->asString()))
       return false;
-    if (!xsp.IsGameType())
+    if (!MEDIA::LIBRARY_QUERY::ListsFrom(xsp.GetType(), MEDIA::MediaSection::GAMES))
       continue;
 
-    std::set<std::string, std::less<>> playlists;
-    filter.AppendWhere(xsp.GetWhereClause(*this, playlists));
-
-    if (xsp.GetLimit() > 0)
-      sorting.limitEnd = xsp.GetLimit();
-    if (xsp.GetOrder() != SortBy::NONE)
-      sorting.sortBy = xsp.GetOrder();
-    if (xsp.GetOrderDirection() != SortOrder::NONE)
-      sorting.sortOrder = xsp.GetOrderDirection();
-    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-            CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING))
-      sorting.sortAttributes = SortAttributeIgnoreArticle;
+    const std::optional<std::string> where{
+        xsp.GetWhereClause(*this, MEDIA::TYPE::GAME, /* useOriginalDate */ false)};
+    if (!where)
+      return false;
+    filter.AppendWhere(*where);
+    xsp.ApplyOrder(sorting, CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                                CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING));
   }
 
   return true;
@@ -506,22 +511,18 @@ bool CGameDatabase::GetGamesByWhere(const std::string& baseDir,
       CGameInfoTag game;
       GetDetailsForGame(record, game);
 
-      const auto item = std::make_shared<CFileItem>(DisplayTitle(game, record));
-      *item->GetGameInfoTag() = game;
-
       // A game plays its default release; with no file it can only be browsed
-      if (!game.GetURL().empty())
-      {
-        item->SetPath(game.GetURL());
-        item->SetFolder(false);
-      }
-      else
+      const bool playable = !game.GetURL().empty();
+      std::string path = game.GetURL();
+      if (!playable)
       {
         CGameDbUrl itemUrl{url};
         itemUrl.AppendPath(std::to_string(game.GetDatabaseId()) + "/");
-        item->SetPath(itemUrl.ToString());
-        item->SetFolder(true);
+        path = itemUrl.ToString();
       }
+      const auto item = std::make_shared<CFileItem>(path, DisplayTitle(game, record));
+      *item->GetGameInfoTag() = game;
+      item->SetFolder(!playable);
       item->SetProperty("gameid", game.GetDatabaseId());
 
       // Everything else the library holds about this game, so a skin can put
@@ -578,8 +579,8 @@ bool CGameDatabase::GetGamesByWhere(const std::string& baseDir,
       SetCoopProperties(*item, game);
       SetLanguageProperties(*item, game);
       if (game.GetPlayTime() > 0)
-        item->SetProperty("playtime", StringUtils::SecondsToTimeString(game.GetPlayTime(),
-                                                                       TIME_FORMAT_HH_MM));
+        item->SetProperty("playtime",
+                          StringUtils::SecondsToTimeString(game.GetPlayTime(), TIME_FORMAT_HH_MM));
       if (game.GetAchievementsEarned() > 0)
         item->SetProperty("achievementsearned", game.GetAchievementsEarned());
       // Kept in IGDB's order, which no field of the game sorts by, the way a
@@ -799,8 +800,7 @@ std::shared_ptr<CFileItem> SeriesItem(const std::string& name,
                                       int idSeries,
                                       int count)
 {
-  auto item = std::make_shared<CFileItem>(name);
-  item->SetPath(path);
+  auto item = std::make_shared<CFileItem>(path, name);
   item->SetFolder(true);
   item->SetLabelPreformatted(true);
   item->SetLabel2(std::to_string(count));
@@ -946,7 +946,37 @@ int CGameDatabase::CountGames(const std::string& baseDir)
   return 0;
 }
 
-bool CGameDatabase::GetFacetNav(const std::string& baseDir, CFileItemList& items)
+bool CGameDatabase::GetPlatformsByWhere(const std::string& baseDir,
+                                        const Filter& filter,
+                                        CFileItemList& items)
+{
+  CGameDbUrl url;
+  Filter scope{filter};
+  SortDescription sorting;
+  if (!url.FromString(baseDir) || !GetFilter(url, scope, sorting))
+    return false;
+
+  std::vector<int> ids;
+  if (!GetIntValues("SELECT DISTINCT game_view.idPlatform FROM game_view " + scope.join +
+                        (scope.where.empty() ? "" : " WHERE " + scope.where),
+                    ids))
+    return false;
+
+  CFileItemList platforms;
+  if (!GetPlatformsNav(baseDir, platforms))
+    return false;
+  for (const auto& item : platforms)
+  {
+    if (std::ranges::find(ids, item->GetProperty("platformid").asInteger32()) != ids.end())
+      items.Add(item);
+  }
+  items.SetContent(platforms.GetContent());
+  return true;
+}
+
+bool CGameDatabase::GetFacetNav(const std::string& baseDir,
+                                CFileItemList& items,
+                                const Filter& filter)
 {
   try
   {
@@ -969,7 +999,7 @@ bool CGameDatabase::GetFacetNav(const std::string& baseDir, CFileItemList& items
     }
 
     // The scope every facet is counted within
-    Filter scope;
+    Filter scope{filter};
     SortDescription sorting;
     if (!GetFilter(scopeUrl, scope, sorting))
       return false;
@@ -1072,8 +1102,7 @@ bool CGameDatabase::GetFacetNav(const std::string& baseDir, CFileItemList& items
         return false;
     }
 
-    std::string base = characterGame > 0 ? scopeUrl.ToString() : baseDir;
-    URIUtils::AddSlashAtEnd(base);
+    const std::string base = characterGame > 0 ? scopeUrl.ToString() : baseDir;
 
     // Skins pick the icon for a genre folder by its type, and a game facet has
     // no info tag to say it; a home widget can't read it off the listing's
@@ -1095,8 +1124,8 @@ bool CGameDatabase::GetFacetNav(const std::string& baseDir, CFileItemList& items
                             : id + "+";
         const int count = m_pDS->fv("n").get_asInt();
 
-        const auto item = std::make_shared<CFileItem>(label);
-        item->SetPath(base + (numericValue ? id : CURL::Encode(id)) + "/");
+        const auto item = std::make_shared<CFileItem>(
+            ChildPath(base, numericValue ? id : CURL::Encode(id)), label);
         item->SetFolder(true);
         item->SetLabelPreformatted(true);
         item->SetLabel2(std::to_string(count));
@@ -1145,13 +1174,13 @@ bool CGameDatabase::GetReleasesNav(const std::string& baseDir, CFileItemList& it
     if (release.files.empty())
       continue;
 
-    const auto item = std::make_shared<CFileItem>(ReleaseLabel(game.GetTitle(), release));
+    const auto item = std::make_shared<CFileItem>(release.files.front().path,
+                                                  ReleaseLabel(game.GetTitle(), release));
     CGameInfoTag tag = game;
     tag.SetTitle(release.title.empty() ? game.GetTitle() : release.title);
     tag.SetRegion(RegionNames(release, ","));
     tag.SetURL(release.files.front().path);
     *item->GetGameInfoTag() = tag;
-    item->SetPath(release.files.front().path);
     item->SetFolder(false);
     item->SetLabelPreformatted(true);
     item->SetProperty("gameid", game.GetDatabaseId());

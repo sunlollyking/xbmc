@@ -84,8 +84,8 @@ bool CSourcesDirectory::GetDirectory(const std::vector<CMediaSource>& sources, C
     }
     else if (URIUtils::IsProtocol(pItem->GetPath(), "addons"))
       strIcon = ART::DEFAULT::HARD_DISK;
-    else if (   pItem->IsPath("special://musicplaylists/")
-             || pItem->IsPath("special://videoplaylists/"))
+    else if (pItem->IsPath(CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::MUSIC)) ||
+             pItem->IsPath(CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::VIDEO)))
       strIcon = ART::DEFAULT::PLAYLIST;
     else if (VIDEO::IsVideoDb(*pItem) || MUSIC::IsMusicDb(*pItem) || pItem->IsPlugin() ||
              pItem->IsPath(ITEM::PLACEHOLDER::MUSIC_SEARCH))
@@ -103,6 +103,9 @@ bool CSourcesDirectory::GetDirectory(const std::vector<CMediaSource>& sources, C
     else if (pItem->IsRemovable() &&
              CServiceBroker::GetGUI()->GetTextureManager().HasTexture(ART::DEFAULT::REMOVABLE_DISK))
       strIcon = ART::DEFAULT::REMOVABLE_DISK;
+    // Folder of this device chosen in the browser (wasm)
+    else if (URIUtils::IsProtocol(pItem->GetPath(), "device"))
+      strIcon = ART::DEFAULT::FOLDER;
     else
       strIcon = ART::DEFAULT::HARD_DISK;
 

@@ -62,7 +62,7 @@ CGUIDialogMediaSource::CGUIDialogMediaSource(void)
     : CGUIDialog(WINDOW_DIALOG_MEDIA_SOURCE, "DialogMediaSource.xml"),
       m_paths(std::make_unique<CFileItemList>())
 {
-  m_loadType = KEEP_IN_MEMORY;
+  SetLoadType(KEEP_IN_MEMORY);
 }
 
 CGUIDialogMediaSource::~CGUIDialogMediaSource() = default;
@@ -274,7 +274,7 @@ void CGUIDialogMediaSource::OnPathBrowse(int item)
 #endif
 
     // add the music playlist location
-    share1.strPath = "special://musicplaylists/";
+    share1.strPath = CUtil::PlaylistsPathOf(MediaSection::MUSIC);
     share1.strName = localizeStrings.Get(20011);
     share1.m_ignore = true;
     extraShares.push_back(share1);
@@ -333,7 +333,7 @@ void CGUIDialogMediaSource::OnPathBrowse(int item)
 
     // add the video playlist location
     share1.m_ignore = true;
-    share1.strPath = "special://videoplaylists/";
+    share1.strPath = CUtil::PlaylistsPathOf(MediaSection::VIDEO);
     share1.strName = localizeStrings.Get(20012);
     extraShares.push_back(share1);
 
@@ -412,7 +412,7 @@ void CGUIDialogMediaSource::OnPathBrowse(int item)
                                               extraShares.empty() ? nullptr : &extraShares))
   {
     if (item < m_paths->Size()) // if the skin does funky things, m_paths may have been cleared
-      m_paths->Get(item)->SetPath(path);
+      ChangePath(item, path);
     if (!m_bNameChanged || m_name.empty())
     {
       CURL url(path);
@@ -435,7 +435,7 @@ void CGUIDialogMediaSource::OnPath(int item)
   CGUIKeyboardFactory::ShowAndGetInput(
       path, CVariant{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(1021)},
       false);
-  m_paths->Get(item)->SetPath(path);
+  ChangePath(item, path);
 
   if (!m_bNameChanged || m_name.empty())
   {
@@ -445,6 +445,13 @@ void CGUIDialogMediaSource::OnPath(int item)
     m_name = CUtil::GetTitleFromPath(m_name);
   }
   UpdateButtons();
+}
+
+void CGUIDialogMediaSource::ChangePath(int item, const std::string& path)
+{
+  const CFileItemPtr oldItem{m_paths->Get(item)};
+  m_paths->Remove(item);
+  m_paths->AddFront(std::make_shared<CFileItem>(*oldItem, path), item);
 }
 
 void CGUIDialogMediaSource::OnOK()

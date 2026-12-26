@@ -38,6 +38,8 @@
 #include <algorithm>
 #include <map>
 #include <ranges>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace KODI;
@@ -55,6 +57,11 @@ CFileItemList::CFileItemList(const std::string& strPath) : CFileItem(strPath, tr
 CFileItemList::~CFileItemList()
 {
   Clear();
+}
+
+void CFileItemList::SetURL(const CURL& url)
+{
+  SetPath(url.Get());
 }
 
 CFileItemPtr CFileItemList::operator[](int iItem) const
@@ -106,9 +113,9 @@ bool CFileItemList::Contains(const std::string& fileName) const
 
 void CFileItemList::Clear()
 {
-  std::unique_lock lock(m_lock);
-
   ClearItems();
+
+  std::unique_lock lock(m_lock);
   m_sortDescription.sortBy = SortBy::NONE;
   m_sortDescription.sortOrder = SortOrder::NONE;
   m_sortDescription.sortAttributes = SortAttributeNone;
@@ -121,12 +128,16 @@ void CFileItemList::Clear()
 
 void CFileItemList::ClearItems()
 {
-  std::unique_lock lock(m_lock);
+  decltype(m_items) items;
+  {
+    std::unique_lock lock(m_lock);
+    items.swap(m_items);
+    m_map.clear();
+  }
   // make sure we free the memory of the items (these are GUIControls which may have allocated resources)
+  // outside the lock, as freeing them needs the graphics context
   FreeMemory();
-  std::ranges::for_each(m_items, [](const auto& item) { item->FreeMemory(); });
-  m_items.clear();
-  m_map.clear();
+  std::ranges::for_each(items, [](const auto& item) { item->FreeMemory(); });
 }
 
 void CFileItemList::AddFastLookupItem(const CFileItemPtr& item)
@@ -235,10 +246,10 @@ void CFileItemList::Append(const CFileItemList& itemlist)
 
 void CFileItemList::Assign(const CFileItemList& itemlist, bool append)
 {
-  std::unique_lock lock(m_lock);
   if (!append)
     Clear();
 
+  std::unique_lock lock(m_lock);
   Append(itemlist);
 
   //! @todo Is it intentional not to copy CFileItem properties, except path, label, art and property map?
@@ -671,29 +682,38 @@ void CFileItemList::RemoveExtensions()
 
 namespace
 {
-void ChangeFolderToFile(const std::shared_ptr<CFileItem>& item, const std::string& playPath)
+std::shared_ptr<CFileItem> ChangeFolderToFile(const CFileItem& item, const std::string& playPath)
 {
-  item->SetPath(playPath); // updated path (for DVD/Bluray files)
-  item->SetFolder(false);
+  auto file{std::make_shared<CFileItem>(item, playPath)}; // updated path (for DVD/Bluray files)
+  file->SetFolder(false);
+  return file;
 }
 
-void ConvertDiscFoldersToFiles(std::vector<std::shared_ptr<CFileItem>> items)
+void ConvertDiscFoldersToFiles(std::vector<std::shared_ptr<CFileItem>>& items)
 {
-  auto folderItems{items | std::views::filter(
-                               [](const std::shared_ptr<CFileItem>& item) {
-                                 return item->IsFolder() &&
-                                        !item->GetProperty(PROPERTY_UNCHANGED).asBoolean();
-                               })};
-  for (const auto& item : folderItems)
+  for (auto& item : items)
   {
+    if (!item->IsFolder() || item->GetProperty(PROPERTY_UNCHANGED).asBoolean())
+      continue;
+
     if (auto playPath{VIDEO::UTILS::GetOpticalMediaPath(*item)}; !playPath.empty())
     {
       CURL url(playPath);
       if (url.IsProtocol("udf"))
         playPath = url.GetHostName();
-      ChangeFolderToFile(item, playPath);
+      item = ChangeFolderToFile(*item, playPath);
     }
   }
+}
+
+//! A stack part's volume as it tells the parts apart: without its separators, so " cd1" and "-cd1"
+//! are one volume
+std::string GetStackVolume(std::string_view volume)
+{
+  std::string name;
+  std::ranges::copy_if(volume, std::back_inserter(name), [](char c)
+                       { return std::string_view{" _.-"}.find(c) == std::string_view::npos; });
+  return name;
 }
 } // namespace
 
@@ -718,24 +738,11 @@ void CFileItemList::Stack()
     return;
 
   // Get REs
-  // Precompile our REs
+  // Precompile our REs. Either list may be empty, which stops only its own kind of stacking.
   std::vector<CRegExp> folderRegExps{
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_folderStackRegExps};
-
-  if (folderRegExps.empty())
-  {
-    CLog::LogF(LOGDEBUG, "No stack expressions available. Skipping folder stacking");
-    return;
-  }
-
   std::vector<CRegExp> fileRegExps{
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoStackRegExps};
-
-  if (fileRegExps.empty())
-  {
-    CLog::LogF(LOGDEBUG, "No stack expressions available. Skipping file stacking");
-    return;
-  }
 
   std::vector<StackCandidate> stackCandidates;
   for (int i = 0; i < Size(); ++i)
@@ -767,7 +774,12 @@ void CFileItemList::Stack()
 
           // Only expect one media file per folder (if >1 should be a file stack)
           if (items.GetFileCount() == 1)
-            playPath = items[0]->GetPath();
+          {
+            // The part is that file, as the folder may hold folders too (e.g. Subs)
+            const auto file{std::ranges::find_if(items.GetList(), [](const auto& listed)
+                                                 { return !listed->IsFolder(); })};
+            playPath = (*file)->GetPath();
+          }
           else
           {
             CLog::LogF(LOGDEBUG,
@@ -842,7 +854,7 @@ void CFileItemList::Stack()
   for (const auto& [candidate, count] :
        countedCandidates | std::views::filter([](const auto& c) { return c.second > 1; }))
   {
-    // Find all the parts of this stack (sorted by volume)
+    // Find all the parts of this stack
     std::vector<StackCandidate> parts;
     std::ranges::copy(stackCandidates | std::views::filter(
                                             [type = candidate.type, title = candidate.title,
@@ -852,8 +864,13 @@ void CFileItemList::Stack()
                                             }),
                       std::back_inserter(parts));
 
+    // Sort them by volume without its separators, so one volume written two ways lies together
+    const auto stackVolume{[](const StackCandidate& part) { return GetStackVolume(part.volume); }};
+    std::ranges::sort(parts, {}, [&stackVolume](const StackCandidate& part)
+                      { return std::pair{stackVolume(part), part.volume}; });
+
     // Every part of a stack should be a different volume
-    if (std::ranges::adjacent_find(parts, {}, &StackCandidate::volume) != parts.end())
+    if (std::ranges::adjacent_find(parts, {}, stackVolume) != parts.end())
     {
       CLog::LogF(LOGDEBUG,
                  "Skipping stack '{}' - {} parts found, but not all of a different volume",
@@ -867,7 +884,8 @@ void CFileItemList::Stack()
     {
       // Now the stack is known to have more than one part
       if (!stackItem.playPath.empty())
-        ChangeFolderToFile(Get(stackItem.index), stackItem.playPath);
+        m_items[stackItem.index] =
+            ChangeFolderToFile(*m_items[stackItem.index], stackItem.playPath);
 
       stack.emplace_back(stackItem.index);
       size += stackItem.size;
@@ -877,7 +895,7 @@ void CFileItemList::Stack()
 
     // Generate combined stack path
     // @todo - why is RAR a special case here? a RAR file could be part of a stack.
-    const auto& baseItem{Get(stack[0])};
+    std::shared_ptr<CFileItem> baseItem{Get(stack[0])};
     const std::string stackPath{baseItem->IsRAR()
                                     ? baseItem->GetPath()
                                     : CStackDirectory::ConstructStackPath(*this, stack)};
@@ -892,7 +910,8 @@ void CFileItemList::Stack()
       URIUtils::RemoveExtension(stackName);
 
     // Update item
-    baseItem->SetPath(stackPath);
+    baseItem = std::make_shared<CFileItem>(*baseItem, stackPath);
+    m_items[stack[0]] = baseItem;
     baseItem->SetLabel(stackName);
     baseItem->SetSize(size);
 
@@ -1048,8 +1067,10 @@ bool CFileItemList::UpdateItem(const CFileItem* item, bool replaceLabels /* = tr
     return false;
 
   std::unique_lock lock(m_lock);
+  // ".." has the path of the item it leads back to, but is not that item
   const auto it =
-      std::ranges::find_if(m_items, [&item](const auto& pItem) { return pItem->IsSamePath(item); });
+      std::ranges::find_if(m_items, [&item](const auto& pItem)
+                           { return !pItem->IsParentFolder() && pItem->IsSamePath(item); });
   if (it != m_items.end())
     (*it)->UpdateInfo(*item, replaceLabels);
 

@@ -50,7 +50,7 @@ CGUIBaseContainer::RENDERITEM::RENDERITEM(float newPosX,
                                           bool newFocused)
   : posX(newPosX),
     posY(newPosY),
-    item(newItem),
+    item(std::move(newItem)),
     focused(newFocused)
 {
 }
@@ -212,6 +212,7 @@ void CGUIBaseContainer::Process(unsigned int currentTime, CDirtyRegionList &dirt
   end += cacheAfter * m_layout->Size(m_orientation);
 
   int current = offset - cacheBefore;
+  m_activeItems.clear();
   while (pos < end && !m_items.empty())
   {
     int itemNo = CorrectOffset(current, 0);
@@ -220,7 +221,8 @@ void CGUIBaseContainer::Process(unsigned int currentTime, CDirtyRegionList &dirt
     bool focused = (current == GetOffset() + GetCursor());
     if (itemNo >= 0)
     {
-      std::shared_ptr<CGUIListItem> item = m_items[itemNo];
+      std::shared_ptr<CGUIListItem>& item = m_items[itemNo];
+      m_activeItems.push_back(itemNo);
       item->SetCurrentItem(itemNo + 1);
 
       // render our item
@@ -257,25 +259,29 @@ void CGUIBaseContainer::ProcessItem(float posX,
 
   if (m_bInvalidated)
     item->SetInvalid();
+
+  const auto processLayout = [&](CGUIListItemLayout& layout, CGUIListItemLayout* other)
+  {
+    if (other && other->IsShown())
+    {
+      // the layouts don't mark the switch between them as dirty, and the regions of the layout
+      // shown now are from its last use, possibly at another position
+      dirtyregions.emplace_back(other->GetRenderRegion());
+      other->SetShown(false);
+      CDirtyRegionList outdatedRegions;
+      layout.Process(item.get(), m_parentID, currentTime, outdatedRegions);
+      dirtyregions.emplace_back(layout.GetRenderRegion());
+    }
+    else
+      layout.Process(item.get(), m_parentID, currentTime, dirtyregions);
+    layout.SetShown(true);
+  };
+
   if (focused)
   {
     if (!item->GetFocusedLayout())
     {
       item->SetFocusedLayout(std::make_unique<CGUIListItemLayout>(*m_focusedLayout, this));
-    }
-    if (item != m_lastItem)
-    {
-      // the layouts don't mark the switch between them as dirty
-      const auto addLayoutRegions = [&dirtyregions](CGUIListItem& listItem)
-      {
-        if (listItem.GetLayout())
-          dirtyregions.emplace_back(listItem.GetLayout()->GetRenderRegion());
-        if (listItem.GetFocusedLayout())
-          dirtyregions.emplace_back(listItem.GetFocusedLayout()->GetRenderRegion());
-      };
-      addLayoutRegions(*item);
-      if (m_lastItem)
-        addLayoutRegions(*m_lastItem);
     }
     if (item->GetFocusedLayout())
     {
@@ -291,7 +297,7 @@ void CGUIBaseContainer::ProcessItem(float posX,
           subItem = m_lastItem->GetFocusedLayout()->GetFocusedItem();
         item->GetFocusedLayout()->SetFocusedItem(subItem ? subItem : 1);
       }
-      item->GetFocusedLayout()->Process(item.get(), m_parentID, currentTime, dirtyregions);
+      processLayout(*item->GetFocusedLayout(), item->GetLayout());
     }
     m_lastItem = item;
   }
@@ -304,10 +310,22 @@ void CGUIBaseContainer::ProcessItem(float posX,
       auto layout = std::make_unique<CGUIListItemLayout>(*m_layout, this);
       item->SetLayout(std::move(layout));
     }
-    if (item->GetFocusedLayout() && item->GetFocusedLayout()->IsAnimating(ANIM_TYPE_UNFOCUS))
+    // the focused layout is shown until its unfocus animation ended
+    const auto unfocusing = [&item] {
+      return item->GetFocusedLayout() && item->GetFocusedLayout()->IsAnimating(ANIM_TYPE_UNFOCUS);
+    };
+    if (unfocusing())
       item->GetFocusedLayout()->Process(item.get(), m_parentID, currentTime, dirtyregions);
     if (item->GetLayout())
-      item->GetLayout()->Process(item.get(), m_parentID, currentTime, dirtyregions);
+    {
+      if (unfocusing())
+      {
+        CDirtyRegionList hiddenRegions;
+        item->GetLayout()->Process(item.get(), m_parentID, currentTime, hiddenRegions);
+      }
+      else
+        processLayout(*item->GetLayout(), item->GetFocusedLayout());
+    }
   }
 
   CServiceBroker::GetWinSystem()->GetGfxContext().RestoreOrigin();
@@ -350,7 +368,7 @@ void CGUIBaseContainer::Render()
       bool focused = (current == GetOffset() + GetCursor());
       if (itemNo >= 0)
       {
-        std::shared_ptr<CGUIListItem> item = m_items[itemNo];
+        const std::shared_ptr<CGUIListItem>& item = m_items[itemNo];
         // render our item
         if (focused)
         {
@@ -373,9 +391,9 @@ void CGUIBaseContainer::Render()
     if (focusedItem)
     {
       if (m_orientation == VERTICAL)
-        m_renderItems.emplace_back(origin.x, focusedPos, focusedItem, true);
+        m_renderItems.emplace_back(origin.x, focusedPos, std::move(focusedItem), true);
       else
-        m_renderItems.emplace_back(focusedPos, origin.y, focusedItem, true);
+        m_renderItems.emplace_back(focusedPos, origin.y, std::move(focusedItem), true);
     }
 
     if (CServiceBroker::GetWinSystem()->GetGfxContext().GetRenderOrder() ==
@@ -561,7 +579,6 @@ bool CGUIBaseContainer::OnMessage(CGUIMessage& message)
         for (int i = 0; i < items->Size(); i++)
           m_items.push_back(items->Get(i));
         UpdateLayout(true); // true to refresh all items
-        UpdateScrollByLetter();
         SelectItem(message.GetParam1());
         return true;
       }
@@ -684,6 +701,7 @@ void CGUIBaseContainer::OnRight()
 
 void CGUIBaseContainer::OnNextLetter()
 {
+  UpdateScrollByLetter();
   const int offset = CorrectOffset(GetOffset(), GetCursor());
   // Binary search for first letter offset greater than current position
   auto it =
@@ -694,6 +712,7 @@ void CGUIBaseContainer::OnNextLetter()
 
 void CGUIBaseContainer::OnPrevLetter()
 {
+  UpdateScrollByLetter();
   const int offset = CorrectOffset(GetOffset(), GetCursor());
   if (m_letterOffsets.empty())
     return;
@@ -713,6 +732,7 @@ void CGUIBaseContainer::OnJumpLetter(const std::string& letter, bool skip /*=fal
 
   m_matchTimer.StartZero();
 
+  UpdateScrollByLetter();
   // we can't jump through letters if we have none
   if (m_letterOffsets.empty())
     return;
@@ -749,7 +769,11 @@ void CGUIBaseContainer::OnJumpSMS(int letter)
   static const char letterMap[8][6] = { "ABC2", "DEF3", "GHI4", "JKL5", "MNO6", "PQRS7", "TUV8", "WXYZ9" };
 
   // only 2..9 supported
-  if (letter < 2 || letter > 9 || m_letterOffsets.empty())
+  if (letter < 2 || letter > 9)
+    return;
+
+  UpdateScrollByLetter();
+  if (m_letterOffsets.empty())
     return;
 
   const std::string letters = letterMap[letter - 2];
@@ -1126,13 +1150,16 @@ void CGUIBaseContainer::UpdateVisibility(const CGUIListItem *item)
 
 void CGUIBaseContainer::AssignDepth()
 {
-  std::shared_ptr<CGUIListItem> focusedItem = nullptr;
-  int32_t current = 0;
+  CGUIListItem* focusedItem = nullptr;
+  const int focusedNo = GetOffset() + GetCursor();
 
-  for (const auto& item : m_items)
+  for (const int itemNo : m_activeItems)
   {
-    bool focused = (current == GetOffset() + GetCursor());
-    if (focused)
+    if (itemNo < 0 || itemNo >= static_cast<int>(m_items.size()))
+      continue;
+
+    CGUIListItem* item = m_items[itemNo].get();
+    if (itemNo == focusedNo)
     {
       focusedItem = item;
     }
@@ -1143,7 +1170,6 @@ void CGUIBaseContainer::AssignDepth()
       if (item->GetLayout())
         item->GetLayout()->AssignDepth();
     }
-    current++;
   }
 
   if (focusedItem)
@@ -1210,9 +1236,6 @@ void CGUIBaseContainer::UpdateListProvider(bool forceRefresh /* = false */)
         SelectItem(m_items.size()-1);
       SetInvalid();
     }
-    // always update the scroll by letter, as the list provider may have altered labels
-    // while not actually changing the list items.
-    UpdateScrollByLetter();
   }
 }
 
@@ -1244,11 +1267,14 @@ void CGUIBaseContainer::CalculateLayout()
 
   // Pre-allocate render items vector to avoid per-frame allocations
   m_renderItems.reserve(m_itemsPerPage + m_cacheItems * 2 + 1);
+  m_activeItems.reserve(m_itemsPerPage + m_cacheItems * 2 + 1);
 
   // ensure that the scroll offset is a multiple of our size
   m_scroller.SetValue(GetOffset() * m_layout->Size(m_orientation));
 }
 
+// Only the letter actions read the offsets, and a list provider can change its labels at any
+// time, so they are built for each action
 void CGUIBaseContainer::UpdateScrollByLetter()
 {
   m_letterOffsets.clear();
@@ -1392,6 +1418,9 @@ void CGUIBaseContainer::Reset()
   m_releasedItems.insert(m_items.begin(), m_items.end());
 
   m_items.clear();
+  m_renderItems.clear();
+  m_activeItems.clear();
+  m_freeItemCount = 0;
   m_lastItem.reset();
   ResetAutoScrolling();
   m_lastPageControlOffset.reset();
@@ -1440,6 +1469,13 @@ void CGUIBaseContainer::SetRenderOffset(const CPoint &offset)
 
 void CGUIBaseContainer::FreeMemory(int keepStart, int keepEnd)
 {
+  if (keepStart == m_freeKeepStart && keepEnd == m_freeKeepEnd && m_items.size() == m_freeItemCount)
+    return;
+
+  m_freeKeepStart = keepStart;
+  m_freeKeepEnd = keepEnd;
+  m_freeItemCount = m_items.size();
+
   if (keepStart < keepEnd)
   { // remove before keepStart and after keepEnd
     for (int i = 0; i < keepStart && i < (int)m_items.size(); ++i)

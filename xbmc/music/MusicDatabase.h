@@ -23,6 +23,7 @@
 
 #include <cctype>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -40,7 +41,11 @@ class CMusicRole;
 class CSong;
 enum class ReleaseType;
 class ReplayGain;
-class TiXmlNode;
+
+namespace tinyxml2
+{
+class XMLNode;
+} // namespace tinyxml2
 
 namespace dbiplus
 {
@@ -176,6 +181,7 @@ public:
               const ReplayGain& replayGain);
   bool GetSong(int idSong, CSong& song);
 
+  GetResult TryGetSong(int idSong, CSong& song);
   /*! \brief Update a song and all its nested entities (genres, artists, contributors)
     \param song [in/out] the song to update, artist ids are returned in artist credits
     \param bArtists to update artist credits and contributors, default is true
@@ -316,6 +322,9 @@ public:
    \return true if the album is retrieved, false otherwise.
    */
   bool GetAlbum(int idAlbum, CAlbum& album, bool getSongs = true);
+
+  //! An album with no songs is retrieved with an empty song list, not reported as missing.
+  GetResult TryGetAlbum(int idAlbum, CAlbum& album, bool getSongs = true);
   int UpdateAlbum(int idAlbum,
                   const std::string& strAlbum,
                   const std::string& strMusicBrainzAlbumID,
@@ -384,7 +393,12 @@ public:
                 const std::string& strMusicBrainzArtistID,
                 bool bScrapedMBID = false);
   bool GetArtist(int idArtist, CArtist& artist, bool fetchAll = false);
+
+  //! fetchAll also retrieves the discography and video links.
+  GetResult TryGetArtist(int idArtist, CArtist& artist, bool fetchAll = false);
   bool GetArtistExists(int idArtist);
+
+  GetResult TryGetArtistExists(int idArtist);
   int GetLastArtist() const;
   int GetArtistFromMBID(const std::string& strMusicBrainzArtistID, std::string& artistname);
   int UpdateArtist(int idArtist,
@@ -419,6 +433,12 @@ public:
 
   std::string GetArtistById(int id) const;
   int GetArtistByName(const std::string& strArtist);
+
+  //! \brief The art of the artist of this name. False if no artist has the name, or it has none.
+  bool GetArtistArtByName(const std::string& name, KODI::ART::Artwork& art);
+
+  //! \brief A piece of art of the artist of this name. Empty if no artist has the name.
+  std::string GetArtistArtByName(const std::string& name, const std::string& artType);
   int GetArtistByMatch(const CArtist& artist);
   bool GetArtistFromSong(int idSong, CArtist& artist);
   bool IsSongArtist(int idSong, int idArtist) const;
@@ -644,6 +664,9 @@ public:
                          bool countOnly = false);
   int GetDiscsCount(const std::string& baseDir, const Filter& filter = Filter());
   int GetSongsCount(const Filter& filter = Filter());
+
+  //! \brief The number of different album names the songs carry
+  int GetAlbumNamesCount() const;
   bool GetFilter(CDbUrl& musicUrl, Filter& filter, SortDescription& sorting) override;
   int GetOrderFilter(KODI::MEDIA::TYPE type, const SortDescription& sorting, Filter& filter) const;
 
@@ -680,6 +703,10 @@ public:
   /////////////////////////////////////////////////
   // Scraper
   /////////////////////////////////////////////////
+  /*! \brief Set the information provider for a single artist or album.
+   \param content ARTISTS or ALBUMS.
+   \param scraper nullptr clears the item's own, leaving the default to apply.
+   */
   bool SetScraper(int id, ADDON::ContentType content, const ADDON::ScraperPtr& scraper);
   bool SetScraperAll(const std::string& strBaseDir, const ADDON::ScraperPtr& scraper);
   bool GetScraper(int id, ADDON::ContentType content, ADDON::ScraperPtr& scraper);
@@ -709,7 +736,7 @@ public:
   /////////////////////////////////////////////////
   void ExportToXML(const CLibExportSettings& settings,
                    CGUIDialogProgress* progressDialog = nullptr);
-  bool ExportSongHistory(TiXmlNode* pNode, CGUIDialogProgress* progressDialog = nullptr);
+  bool ExportSongHistory(tinyxml2::XMLNode* pNode, CGUIDialogProgress* progressDialog = nullptr);
   void ImportFromXML(const std::string& xmlFile, CGUIDialogProgress* progressDialog = nullptr);
   bool ImportSongHistory(const std::string& xmlFile,
                          const int total,
@@ -858,10 +885,9 @@ private:
   CMusicRole GetArtistRoleFromDataset(const dbiplus::sql_record* const record,
                                       int offset = 0) const;
   std::string GetMediaDateFromFile(const std::string& strFileNameAndPath) const;
-  void GetFileItemFromDataset(CFileItem* item, const CMusicDbUrl& baseUrl);
-  void GetFileItemFromDataset(const dbiplus::sql_record* const record,
-                              CFileItem* item,
-                              const CMusicDbUrl& baseUrl) const;
+  std::shared_ptr<CFileItem> GetFileItemFromDataset(const CMusicDbUrl& baseUrl);
+  std::shared_ptr<CFileItem> GetFileItemFromDataset(const dbiplus::sql_record* const record,
+                                                    const CMusicDbUrl& baseUrl) const;
   void GetFileItemFromArtistCredits(std::vector<CArtistCredit>& artistCredits,
                                     CFileItem* item) const;
 

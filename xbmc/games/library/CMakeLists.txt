@@ -3,6 +3,7 @@ set(SOURCES GameAgeRatings.cpp
             GameFileIdentity.cpp
             GameHighScores.cpp
             GameInfoScanner.cpp
+            GameLibraryQuery.cpp
             GameLibraryQueue.cpp
             GameLibraryTypes.cpp
             GameListXml.cpp
@@ -17,6 +18,7 @@ set(HEADERS GameAgeRatings.h
             GameFileIdentity.h
             GameHighScores.h
             GameInfoScanner.h
+            GameLibraryQuery.h
             GameLibraryQueue.h
             GameLibraryTypes.h
             GameListXml.h

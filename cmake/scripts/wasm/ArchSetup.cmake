@@ -42,8 +42,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     "-pthread"
     "SHELL:-sMIN_CHROME_VERSION=85"
     "SHELL:-sPTHREAD_POOL_SIZE=16"
-    "SHELL:-sAUDIO_WORKLET"
-    "SHELL:-sWASM_WORKERS"
     "SHELL:-sINITIAL_MEMORY=512MB"
     "SHELL:-sSTACK_SIZE=5MB"
     "SHELL:-sPROXY_TO_PTHREAD"
@@ -54,16 +52,36 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     "SHELL:-sOFFSCREEN_FRAMEBUFFER=1"
     "SHELL:-sGL_SUPPORT_EXPLICIT_SWAP_CONTROL=1"
     "SHELL:-lidbfs.js"
+    "SHELL:-sLZ4"
     "SHELL:-lembind"
     # kodi_pre.js uses Module.ccall('kodi_wasm_dispatch_paste', ...) for clipboard paste.
     "SHELL:-sEXPORTED_RUNTIME_METHODS=ccall,cwrap"
+    "SHELL:-sMAIN_MODULE=2"
+    "SHELL:-sEXPORTED_FUNCTIONS=@${CMAKE_SOURCE_DIR}/cmake/scripts/wasm/addon-exports.txt"
     "SHELL:--pre-js ${CMAKE_SOURCE_DIR}/xbmc/platform/wasm/kodi_pre.js"
     "SHELL:--js-library ${CMAKE_SOURCE_DIR}/xbmc/windowing/wasm/webgl_commit.js"
+    "SHELL:--js-library ${CMAKE_SOURCE_DIR}/xbmc/platform/wasm/audio_worklet.js"
     # BSD sockets over the Tizen Sockets Extension; falls back to the upstream
     # implementation in ordinary browsers.
     "SHELL:--js-library ${CMAKE_SOURCE_DIR}/xbmc/platform/wasm/network/tizen_sockets.js"
     "SHELL:--js-library ${CMAKE_SOURCE_DIR}/xbmc/cores/VideoPlayer/DVDCodecs/Video/webcodecs_bridge.js"
+    "SHELL:--js-library ${CMAKE_SOURCE_DIR}/xbmc/platform/wasm/device_folder.js"
+    # Media backends: the <video> layer, Media Source Extensions and Samsung's Tizen WASM
+    # Player, which is unused outside Samsung TVs.
+    "SHELL:--js-library ${CMAKE_SOURCE_DIR}/xbmc/platform/wasm/media_layer.js"
+    "SHELL:--js-library ${CMAKE_SOURCE_DIR}/xbmc/platform/wasm/mse_bridge.js"
+    "SHELL:--js-library ${CMAKE_SOURCE_DIR}/xbmc/platform/wasm/tizen_emss.js"
   )
+
+  # Exported by the linker, so that side modules get libGL's wrappers, which proxy to the
+  # thread owning the WebGL context.
+  file(STRINGS ${CMAKE_SOURCE_DIR}/cmake/scripts/wasm/addon-exports-gl.txt _wasm_gl_exports
+       REGEX "^[^#]")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               ${CMAKE_SOURCE_DIR}/cmake/scripts/wasm/addon-exports-gl.txt)
+  foreach(_sym IN LISTS _wasm_gl_exports)
+    add_link_options("SHELL:-Wl,--export-if-defined=${_sym}")
+  endforeach()
 
   # tizen_sockets.js returns one getaddrinfo() node per address, and older
   # Emscripten freeaddrinfo() frees only the first one.
@@ -119,9 +137,14 @@ foreach(_dir addons media system userdata)
   add_link_options("SHELL:--preload-file ${WASM_PRELOAD_ROOT}/${_dir}@${WASM_VFS_PREFIX}/${_dir}")
 endforeach()
 
+# Binary add-ons built by the depends system install here.
+if(EXISTS ${DEPENDS_PATH}/addons)
+  add_link_options("SHELL:--preload-file ${DEPENDS_PATH}/addons@${WASM_VFS_PREFIX}/addons")
+endif()
+
 set(ENABLE_UPNP OFF CACHE BOOL "UPnP not available in browser" FORCE)
 set(ENABLE_TESTING OFF CACHE BOOL "Tests do not run in browser" FORCE)
-set(ADDONS_CONFIGURE_AT_STARTUP OFF CACHE BOOL "Binary addons not dynamically loaded in WASM" FORCE)
+set(ADDONS_CONFIGURE_AT_STARTUP OFF CACHE BOOL "Do not configure binary addons at startup in WASM" FORCE)
 set(ENABLE_OPTICAL OFF CACHE BOOL "No optical drives in browser" FORCE)
 set(ENABLE_DVDCSS OFF CACHE BOOL "libdvdcss disabled for WASM" FORCE)
 set(ENABLE_AIRTUNES OFF CACHE BOOL "AirTunes not available in browser" FORCE)

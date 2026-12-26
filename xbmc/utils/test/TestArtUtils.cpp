@@ -7,24 +7,31 @@
  */
 
 #include "FileItem.h"
+#include "FileItemList.h"
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "filesystem/Directory.h"
+#include "filesystem/DirectoryCache.h"
+#include "filesystem/SpecialProtocol.h"
 #include "games/tags/GameInfoTag.h"
 #include "platform/Filesystem.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/ArtTypes.h"
 #include "utils/ArtUtils.h"
-#include "utils/FileUtils.h"
+#include "utils/ScopeGuard.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "video/VideoInfoTag.h"
 
 #include <array>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <random>
+#include <string>
+#include <vector>
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
@@ -377,7 +384,8 @@ TEST_P(GetLocalFanartTest, GetLocalFanart)
     std::error_code ec;
     auto tmpdir = KODI::PLATFORM::FILESYSTEM::temp_directory_path(ec);
     ASSERT_TRUE(!ec);
-    uniq = unique_path("FanartTest%%%%%");
+    // A random suffix can be mistaken for a stacked movie folder (e.g. "cd1").
+    uniq = unique_path("%%%%%FanartTest");
     path = URIUtils::AddFileToFolder(tmpdir, uniq);
     URIUtils::AddSlashAtEnd(path);
     XFILE::CDirectory::Create(path);
@@ -977,8 +985,7 @@ const LocalArtTest local_art_tests[] = {
 
 TEST_P(TestLocalArt, GetLocalArt)
 {
-  CFileItem item;
-  item.SetPath(GetParam().file);
+  CFileItem item{GetParam().file, false};
   CVideoInfoTag* tag{item.GetVideoInfoTag()};
   tag->m_iSeason = GetParam().season;
   tag->m_iEpisode = GetParam().episode;
@@ -1210,16 +1217,68 @@ INSTANTIATE_TEST_SUITE_P(TestArtUtils, GetTbnTest, testing::ValuesIn(tbn_tests))
 TEST(TestArtUtils, GetTbnStack)
 {
   std::error_code ec;
-  auto path = KODI::PLATFORM::FILESYSTEM::temp_directory_path(ec);
+  const auto root = KODI::PLATFORM::FILESYSTEM::create_temp_directory(ec);
   ASSERT_TRUE(!ec);
+  const UTILS::CScopeGuard<const std::string*, nullptr, void(const std::string*)> cleanup(
+      [](const std::string* path) { XFILE::CDirectory::RemoveRecursive(*path); }, &root);
+  const auto path = URIUtils::AddFileToFolder(root, "tbn_test");
+  ASSERT_TRUE(XFILE::CDirectory::Create(path));
   const auto file_path = URIUtils::AddFileToFolder(path, "foo-cd1.tbn");
   {
     std::ofstream of(file_path, std::ios::out);
+    ASSERT_TRUE(of.is_open());
   }
   const std::string stackPath =
       fmt::format("stack://{} , {}", URIUtils::AddFileToFolder(path, "foo-cd1.avi"),
                   URIUtils::AddFileToFolder(path, "foo-cd2.avi"));
   CFileItem item(stackPath, false);
   EXPECT_EQ(ART::GetTBNFile(item), file_path);
-  CFileUtils::DeleteItem(file_path);
+}
+
+// ART::AddLocalItemArtwork() tests
+
+namespace
+{
+//! The art beside a movie alone in its folder, as the directory cache lists it. The folder itself
+//! doesn't exist, so a listing not taken from the cache finds no art.
+class AddLocalItemArtworkTest : public AdvancedSettingsResetBase
+{
+protected:
+  void TearDown() override { g_directoryCache.ClearDirectory(CURL{m_folder}); }
+
+  //! Has the directory cache list the folder's art in the order given
+  void List(const std::vector<std::string>& names) const
+  {
+    CFileItemList items;
+    for (const auto& name : names)
+      items.Add(std::make_shared<CFileItem>(Path(name), false));
+    g_directoryCache.SetDirectory(CURL{m_folder}, items, XFILE::CacheType::ALWAYS);
+  }
+
+  std::string Path(const std::string& name) const
+  {
+    return URIUtils::AddFileToFolder(m_folder, name);
+  }
+
+  const std::string m_folder{URIUtils::AddFileToFolder(
+      CSpecialProtocol::TranslatePath("special://temp/"), "TestArtUtils", "Movie/")};
+};
+} // namespace
+
+TEST_F(AddLocalItemArtworkTest, AFilesOwnArtWinsOverTheFoldersWhicheverIsListedFirst)
+{
+  for (const auto& names :
+       {std::vector<std::string>{"Movie-poster.jpg", "poster.jpg", "fanart.jpg"},
+        std::vector<std::string>{"fanart.jpg", "poster.jpg", "Movie-poster.jpg"}})
+  {
+    SCOPED_TRACE(StringUtils::Join(names, ", "));
+    List(names);
+
+    ART::Artwork art;
+    ART::AddLocalItemArtwork(art, {ART::TYPE::POSTER, ART::TYPE::FANART}, Path("Movie.mkv"), false,
+                             false, true);
+
+    EXPECT_EQ(Path("Movie-poster.jpg"), art[ART::TYPE::POSTER]);
+    EXPECT_EQ(Path("fanart.jpg"), art[ART::TYPE::FANART]);
+  }
 }

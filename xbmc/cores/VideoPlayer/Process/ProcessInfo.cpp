@@ -56,6 +56,10 @@ void CProcessInfo::SetDataCache(CDataCacheCore *cache)
   m_renderVideoLayer = false;
   m_dataCache->SetGuiRender(m_renderGuiLayer);
   m_dataCache->SetVideoRender(m_renderVideoLayer);
+
+  std::unique_lock lock(m_renderSection);
+  m_isClockSync = false;
+  m_dataCache->SetRenderClockSync(false);
 }
 
 //******************************************************************************
@@ -564,6 +568,9 @@ void CProcessInfo::SetRenderClockSync(bool enabled)
 {
   std::unique_lock lock(m_renderSection);
 
+  if (m_isClockSync == enabled)
+    return;
+
   m_isClockSync = enabled;
 
   if (m_dataCache)
@@ -652,6 +659,20 @@ bool CProcessInfo::IsRealtimeStream()
   std::unique_lock lock(m_stateSection);
 
   return m_realTimeStream;
+}
+
+void CProcessInfo::SetRealtimeAudioPassthrough(bool allowed)
+{
+  std::unique_lock lock(m_stateSection);
+
+  m_realtimeAudioPassthrough = allowed;
+}
+
+bool CProcessInfo::IsRealtimeAudioPassthroughAllowed()
+{
+  std::unique_lock lock(m_stateSection);
+
+  return m_realtimeAudioPassthrough;
 }
 
 void CProcessInfo::SetStateStreaming(bool isStreaming)
@@ -753,7 +774,8 @@ float CProcessInfo::MaxTempoPlatform()
 
 bool CProcessInfo::IsTempoAllowed(float tempo)
 {
-  if (tempo > MinTempoPlatform() &&
+  if ((tempo > MinTempoPlatform() ||
+       tempo > CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_minTempo - 0.05f) &&
       (tempo < MaxTempoPlatform() ||
        tempo < CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_maxTempo + 0.05f))
     return true;

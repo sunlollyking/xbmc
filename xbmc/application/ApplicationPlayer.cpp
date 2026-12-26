@@ -10,6 +10,8 @@
 
 #include "HDRStatus.h"
 #include "ServiceBroker.h"
+#include "application/ApplicationComponents.h"
+#include "application/ApplicationContentGeometry.h"
 #include "cores/DataCacheCore.h"
 #include "cores/IPlayer.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
@@ -32,6 +34,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 using namespace KODI;
 using namespace std::chrono_literals;
@@ -175,13 +178,15 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
 
 void CApplicationPlayer::OpenNext(const CPlayerCoreFactory &factory)
 {
-  if (m_nextItem.pItem)
-  {
-    OpenFile(*m_nextItem.pItem, m_nextItem.options,
-             factory,
-             m_nextItem.playerName, *m_nextItem.callback);
-    m_nextItem.pItem.reset();
-  }
+  // Taken out first, as a stop or another file can clear or replace it while it is opened
+  const SNextItem next{std::exchange(m_nextItem, {})};
+  if (next.pItem)
+    OpenFile(*next.pItem, next.options, factory, next.playerName, *next.callback);
+}
+
+bool CApplicationPlayer::HasNextVideo() const
+{
+  return m_nextItem.pItem && VIDEO::IsVideo(*m_nextItem.pItem);
 }
 
 bool CApplicationPlayer::HasPlayer() const
@@ -473,6 +478,18 @@ bool CApplicationPlayer::IsCaching() const
 {
   std::shared_ptr<const IPlayer> player = GetInternal();
   return (player && player->IsCaching());
+}
+
+bool CApplicationPlayer::IsWaitingForAudio() const
+{
+  std::shared_ptr<const IPlayer> player = GetInternal();
+  return (player && player->IsWaitingForAudio());
+}
+
+int CApplicationPlayer::GetWaitingForAudioRemaining() const
+{
+  std::shared_ptr<const IPlayer> player = GetInternal();
+  return player ? player->GetWaitingForAudioRemaining() : 0;
 }
 
 bool CApplicationPlayer::IsInMenu() const
@@ -992,6 +1009,13 @@ void CApplicationPlayer::SetDynamicRangeCompression(long drc)
     player->SetDynamicRangeCompression(drc);
 }
 
+void CApplicationPlayer::NotifyAudioChainReady()
+{
+  std::shared_ptr<IPlayer> player = GetInternal();
+  if (player)
+    player->NotifyAudioChainReady();
+}
+
 void CApplicationPlayer::LoadPage(int p, int sp, unsigned char* buffer)
 {
   std::shared_ptr<IPlayer> player = GetInternal();
@@ -1096,11 +1120,11 @@ void CApplicationPlayer::FlushRenderer()
     player->FlushRenderer();
 }
 
-void CApplicationPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)
+void CApplicationPlayer::SetRenderViewMode(int mode, float par, float shift, bool stretch)
 {
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
-    player->SetRenderViewMode(mode, zoom, par, shift, stretch);
+    player->SetRenderViewMode(mode, par, shift, stretch);
 }
 
 float CApplicationPlayer::GetRenderAspectRatio() const
@@ -1259,7 +1283,8 @@ void CApplicationPlayer::SetVideoSettings(CVideoSettings& settings)
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
   {
-    return player->SetVideoSettings(settings);
+    player->SetVideoSettings(settings);
+    CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>()->Refresh();
   }
 }
 

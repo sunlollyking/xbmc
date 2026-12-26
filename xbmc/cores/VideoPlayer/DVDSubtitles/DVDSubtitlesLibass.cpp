@@ -25,6 +25,7 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -92,6 +93,7 @@ void CDVDSubtitlesLibass::Configure()
 
   ass_set_margins(m_renderer, 0, 0, 0, 0);
   ass_set_use_margins(m_renderer, 0);
+  ass_set_cache_limits(m_renderer, 0, 64);
 
   int fontProvider = ASS_FONTPROVIDER_AUTODETECT;
   std::string fontconfigPath; // Keep string alive for lifetime of fontconfigConfig pointer
@@ -374,17 +376,11 @@ ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
     useFrameMargins = opts.marginsMode == MarginsMode::INSIDE_VIDEO;
   }
 
-  int marginTop{0};
-  int marginLeft{0};
+  FrameMargins margins;
   if (useFrameMargins)
-  {
-    marginTop =
-        static_cast<int>((opts.frameHeight - std::min(opts.videoHeight, opts.frameHeight)) / 2);
-    marginLeft =
-        static_cast<int>((opts.frameWidth - std::min(opts.videoWidth, opts.frameWidth)) / 2);
-  }
+    margins = TrackMargins(opts, m_subtitleType == NATIVE);
 
-  ass_set_margins(m_renderer, marginTop, marginTop, marginLeft, marginLeft);
+  ass_set_margins(m_renderer, margins.top, margins.top, margins.left, margins.left);
   ass_set_use_margins(m_renderer, 0);
 
   float fontScale{1.0f};
@@ -393,6 +389,7 @@ ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
     // Make font size relative to window size instead of video,
     // to show same font size even if the video do not cover in full the
     // window (e.g. cropped videos, zoom effect) and player add black bars.
+    // The video and not the picture: how much of the window it occupies, coded bars included.
     fontScale *= std::max(opts.frameHeight / opts.videoHeight, 1.0f);
   }
 
@@ -623,6 +620,8 @@ void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subSty
   if (m_subtitleType == NATIVE)
   {
     ConfigureAssOverride(subStyle, style);
+    free(defaultStyle.Name);
+    free(defaultStyle.FontName);
     m_currentDefaultStyleId = m_track->default_style;
   }
 }
@@ -763,13 +762,13 @@ void CDVDSubtitlesLibass::AppendTextToEvent(int eventId, const char* text)
   ASS_Event* assEvent = (assEvents + eventId);
   if (assEvent)
   {
-    size_t buffSize = strlen(assEvent->Text) + strlen(text) + 1;
-    char* appendedText = new char[buffSize];
-    strcpy(appendedText, assEvent->Text);
-    strcat(appendedText, text);
-    free(assEvent->Text);
-    assEvent->Text = strdup(appendedText);
-    delete[] appendedText;
+    const size_t textLen = strlen(assEvent->Text);
+    const size_t appendLen = strlen(text);
+    if (char* appendedText = static_cast<char*>(realloc(assEvent->Text, textLen + appendLen + 1)))
+    {
+      memcpy(appendedText + textLen, text, appendLen + 1);
+      assEvent->Text = appendedText;
+    }
   }
 }
 
@@ -820,20 +819,17 @@ int CDVDSubtitlesLibass::DeleteEvents(int nEvents, int threshold)
 
   if (m_track->n_events == 0)
     return ASS_NO_ID;
-  if (m_track->n_events < (threshold - nEvents))
+  if (nEvents <= 0 || m_track->n_events < (threshold - nEvents))
     return m_track->n_events - 1;
 
   // Currently LibAss do not have delete event method we have to free the events
   // and reassign all events starting with the first empty position
-  int n = 0;
-  for (; n < nEvents; n++)
-  {
-    ass_free_event(m_track, n);
-    m_track->n_events--;
-  }
-  for (int i = 0; n > 0 && i < threshold; i++)
-  {
-    m_track->events[i] = m_track->events[i + n];
-  }
+  nEvents = std::min(nEvents, m_track->n_events);
+  const int remaining = m_track->n_events - nEvents;
+  for (int i = 0; i < nEvents; ++i)
+    ass_free_event(m_track, i);
+  if (remaining > 0)
+    std::memmove(m_track->events, m_track->events + nEvents, remaining * sizeof(ASS_Event));
+  m_track->n_events = remaining;
   return m_track->n_events - 1;
 }

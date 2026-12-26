@@ -18,6 +18,7 @@
 #include "guilib/GUIMessage.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
+#include "interfaces/AnnouncementEvents.h"
 #include "interfaces/AnnouncementManager.h"
 #include "messaging/helpers/DialogHelper.h"
 #include "resources/LocalizeStrings.h"
@@ -185,9 +186,9 @@ public:
       return false;
 
     auto& announcer = *CServiceBroker::GetAnnouncementManager();
-    announcer.Announce(ANNOUNCEMENT::GameLibrary, "OnCleanStarted");
+    announcer.Announce(ANNOUNCEMENT::GameLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanStarted{}});
     const int removed = db.CleanDatabase(m_paths);
-    announcer.Announce(ANNOUNCEMENT::GameLibrary, "OnCleanFinished");
+    announcer.Announce(ANNOUNCEMENT::GameLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanFinished{}});
 
     CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
     CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);

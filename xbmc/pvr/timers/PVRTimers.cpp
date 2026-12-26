@@ -102,6 +102,8 @@ CPVRTimers::CPVRTimers()
 {
 }
 
+CPVRTimers::~CPVRTimers() = default;
+
 bool CPVRTimers::Update(const std::vector<std::shared_ptr<CPVRClient>>& clients)
 {
   return LoadFromDatabase(clients) && UpdateFromClients(clients);
@@ -259,6 +261,10 @@ bool CPVRTimers::CheckAndAppendTimerNotification(
   {
     const std::string strMessage =
         bDeleted ? tag->GetDeletedNotificationText() : tag->GetNotificationText();
+    // no notification for states without a text, e.g. a timer reported as new
+    if (strMessage.empty())
+      return false;
+
     timerNotifications.emplace_back(tag->ClientID(), strMessage);
     return true;
   }

@@ -75,6 +75,7 @@
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoUtils.h"
 
 #include <cstdint>
@@ -141,6 +142,12 @@ CFileItem::CFileItem(const CMusicInfoTag& music) : m_strPath(music.GetURL())
 CFileItem::CFileItem(const CVideoInfoTag& movie)
 {
   SetFromVideoInfoTag(movie);
+}
+
+CFileItem::CFileItem(std::string_view path, const CVideoInfoTag& tag) : CFileItem(tag)
+{
+  m_strPath = path;
+  m_urlPathValid.store(false, std::memory_order_release);
 }
 
 void CFileItem::FillMusicInfoTag(const std::shared_ptr<const CPVREpgInfoTag>& tag)
@@ -278,7 +285,12 @@ CFileItem::CFileItem(const std::shared_ptr<CPVRRecording>& record)
 }
 
 CFileItem::CFileItem(const std::shared_ptr<CPVRTimerInfoTag>& timer)
-  : m_strPath(timer->Path()),
+  : CFileItem(timer->Path(), timer)
+{
+}
+
+CFileItem::CFileItem(std::string_view path, const std::shared_ptr<CPVRTimerInfoTag>& timer)
+  : m_strPath(path),
     m_dateTime(timer->StartAsLocalTime()),
     m_bCanQueue(false),
     m_pvrTimerInfoTag(timer)
@@ -320,7 +332,7 @@ CFileItem::CFileItem(std::string_view path, const std::shared_ptr<CPVRProvider>&
   FillInMimeType(false);
 }
 
-CFileItem::CFileItem(const CArtist& artist) : m_strPath(artist.strArtist)
+CFileItem::CFileItem(std::string_view path, const CArtist& artist) : m_strPath(path)
 {
   SetLabel(artist.strArtist);
   SetFolder(true);
@@ -343,6 +355,12 @@ CFileItem::CFileItem(const CFileItem& item) : CGUIListItem(item)
   *this = item;
 }
 
+CFileItem::CFileItem(const CFileItem& item, std::string_view path) : CFileItem(item)
+{
+  m_strPath = path;
+  m_urlPathValid.store(false, std::memory_order_release);
+}
+
 CFileItem::CFileItem(const CGUIListItem& item) : CGUIListItem(item)
 {
   FillInMimeType(false);
@@ -358,6 +376,11 @@ CFileItem::CFileItem(const std::string& strLabel)
 CFileItem::CFileItem(const char* strLabel)
 {
   SetLabel(std::string(strLabel));
+}
+
+CFileItem::CFileItem(std::string_view path, std::string_view label) : m_strPath(path)
+{
+  SetLabel(std::string{label});
 }
 
 CFileItem::CFileItem(const CURL& path, bool bIsFolder) : m_strPath(path.Get())
@@ -410,6 +433,12 @@ CFileItem::CFileItem(const CMediaSource& share) : m_strPath(share.strPath)
 }
 
 CFileItem::CFileItem(const std::shared_ptr<const ADDON::IAddon>& addonInfo) : m_addonInfo(addonInfo)
+{
+}
+
+CFileItem::CFileItem(std::string_view path, const std::shared_ptr<const ADDON::IAddon>& addonInfo)
+  : m_strPath(path),
+    m_addonInfo(addonInfo)
 {
 }
 
@@ -641,9 +670,6 @@ void CFileItem::Archive(CArchive& ar)
 
 void CFileItem::Serialize(CVariant& value) const
 {
-  //! @todo Why is this commented out? The implementation exists but will never be called.
-  //CGUIListItem::Serialize(value["CGUIListItem"]);
-
   value["strPath"] = m_strPath;
   value["dateTime"] = (m_dateTime.IsValid()) ? m_dateTime.GetAsRFC1123DateTime() : "";
   value["lastmodified"] = m_dateTime.IsValid() ? m_dateTime.GetAsDBDateTime() : "";
@@ -1369,8 +1395,11 @@ bool CFileItem::IsSamePath(const CFileItem *item) const
       dbItem.SetProperty(ITEM::PROPERTY::ITEM_START, item->GetProperty(ITEM::PROPERTY::ITEM_START));
     return IsSamePath(&dbItem);
   }
-  if (HasProperty(ITEM::PROPERTY::ORIGINAL_LISTITEM_URL))
-    return (GetProperty(ITEM::PROPERTY::ORIGINAL_LISTITEM_URL) == item->GetPath());
+  // an add-on's item is known by its own url, whatever it resolved to
+  if (HasProperty(ITEM::PROPERTY::UNRESOLVED_PATH) && !URIUtils::IsPlugin(m_strPath))
+    return (GetProperty(ITEM::PROPERTY::UNRESOLVED_PATH) == item->GetPath());
+  if (item->HasProperty(ITEM::PROPERTY::UNRESOLVED_PATH) && !URIUtils::IsPlugin(item->GetPath()))
+    return (item->GetProperty(ITEM::PROPERTY::UNRESOLVED_PATH) == m_strPath);
   return false;
 }
 
@@ -1484,7 +1513,7 @@ void CFileItem::UpdateInfo(const CFileItem& item,
 
 void CFileItem::MergeInfo(const CFileItem& item)
 {
-  // TODO: Currently merge the metadata/art info is implemented for video case only
+  //! @todo Merging metadata/art is implemented for video only
   if (item.HasVideoInfoTag())
   {
     if (item.m_videoInfoTag)
@@ -1565,7 +1594,12 @@ void CFileItem::SetFromVideoInfoTag(const CVideoInfoTag &video)
 {
   if (!video.m_strTitle.empty())
     SetLabel(video.m_strTitle);
-  if (video.m_strFileNameAndPath.empty())
+  if (!m_strPath.empty())
+  {
+    if (!video.m_strFileNameAndPath.empty())
+      SetDynPath(video.m_strFileNameAndPath);
+  }
+  else if (video.m_strFileNameAndPath.empty())
   {
     std::string videoPath = video.m_strPath;
     URIUtils::AddSlashAtEnd(videoPath);
@@ -1679,14 +1713,17 @@ void CFileItem::SetFromSong(const CSong &song)
 {
   if (!song.strTitle.empty())
     SetLabel(song.strTitle);
-  if (song.idSong > 0)
+  if (m_strPath.empty())
   {
-    std::string strExt = URIUtils::GetExtension(song.strFileName);
-    SetPath(StringUtils::Format("{}{}{}", MUSIC::DB_PATH::SONGS, song.idSong, strExt));
-  }
-  else if (!song.strFileName.empty())
-  {
-    SetPath(song.strFileName);
+    if (song.idSong > 0)
+    {
+      std::string strExt = URIUtils::GetExtension(song.strFileName);
+      SetPath(StringUtils::Format("{}{}{}", MUSIC::DB_PATH::SONGS, song.idSong, strExt));
+    }
+    else if (!song.strFileName.empty())
+    {
+      SetPath(song.strFileName);
+    }
   }
   GetMusicInfoTag()->SetSong(song);
   m_lStartOffset = song.iStartOffset;
@@ -1698,13 +1735,6 @@ void CFileItem::SetFromSong(const CSong &song)
   FillInMimeType(false);
 }
 
-/**
-* @todo Ideally this (and SetPath) would not be available outside of construction
-* for CFileItem objects, or at least restricted to essentially be equivalent
-* to construction. This would require re-formulating a bunch of CFileItem
-* construction, and also allowing CFileItemList to have its own (public)
-* SetURL() function, so for now we give direct access.
-*/
 const std::string& CFileItem::GetPath() const
 {
   return m_strPath;
@@ -1715,11 +1745,6 @@ void CFileItem::SetPath(std::string path)
   std::unique_lock lock(m_urlMutex);
   m_strPath = std::move(path);
   m_urlPathValid.store(false, std::memory_order_release);
-}
-
-void CFileItem::SetURL(const CURL& url)
-{
-  SetPath(url.Get());
 }
 
 const CURL& CFileItem::GetCachedURL(CURL& url,
@@ -2135,7 +2160,7 @@ bool CFileItem::LoadMusicTag()
   if (musicDatabase.Open())
   {
     CSong song;
-    if (musicDatabase.GetSongByFileName(m_strPath, song))
+    if (musicDatabase.GetSongByFileName(m_strPath, song, GetStartOffset()))
     {
       GetMusicInfoTag()->SetSong(song);
       return true;
@@ -2287,15 +2312,8 @@ bool CFileItem::LoadDetails()
     if (HasVideoInfoTag())
       return true;
 
-    CVideoDatabase db;
-    if (!db.Open())
-    {
-      CLog::LogF(LOGERROR, "Error opening video database");
-      return false;
-    }
-
     auto tag{std::make_unique<CVideoInfoTag>()};
-    if (db.LoadVideoInfo(GetDynPath(), *tag))
+    if (VIDEO::LIBRARY::LoadVideoInfo(GetDynPath(), *tag))
     {
       const CFileItem loadedItem{*tag};
       UpdateInfo(loadedItem);
@@ -2314,15 +2332,8 @@ bool CFileItem::LoadDetails()
       const auto item{(*playlist)[0]};
       if (VIDEO::IsVideo(*item))
       {
-        CVideoDatabase db;
-        if (!db.Open())
-        {
-          CLog::LogF(LOGERROR, "Error opening video database");
-          return false;
-        }
-
         CVideoInfoTag tag;
-        if (db.LoadVideoInfo(GetDynPath(), tag))
+        if (VIDEO::LIBRARY::LoadVideoInfo(GetDynPath(), tag))
         {
           UpdateInfo(*item);
           *GetVideoInfoTag() = tag;

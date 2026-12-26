@@ -291,7 +291,14 @@ public:
    * \brief The values of a facet (genres, years, ...) a gamedb:// URL lists,
    *        each with how many games have it
    */
-  bool GetFacetNav(const std::string& baseDir, CFileItemList& items);
+  bool GetFacetNav(const std::string& baseDir,
+                   CFileItemList& items,
+                   const Filter& filter = Filter());
+
+  /*!
+   * \brief List the platforms that have games a path and a filter let through
+   */
+  bool GetPlatformsByWhere(const std::string& baseDir, const Filter& filter, CFileItemList& items);
 
   //! \brief How many games a library path lists, as a listing would show them
   int CountGames(const std::string& baseDir);
@@ -474,6 +481,9 @@ public:
    * \name Art
    */
   ///@{
+  using CDatabase::GetArtForItem;
+  using CDatabase::RemoveArtForItem;
+  using CDatabase::SetArtForItem;
   bool SetArtForItem(int mediaId,
                      KODI::MEDIA::TYPE mediaType,
                      const std::string& artType,
@@ -560,6 +570,8 @@ private:
    */
   std::string GameAgeSQL();
   bool GetFilter(CGameDbUrl& url, Filter& filter, SortDescription& sorting);
+
+  static std::string ChildPath(const std::string& base, const std::string& child);
 
   // Platforms
   void GetPlatformFromRecord(PlatformInfo& platform);

@@ -15,8 +15,10 @@ if(TARGET ffmpeg::libpostproc)
 endif()
 
 if(CORE_SYSTEM_NAME STREQUAL windows OR CORE_SYSTEM_NAME STREQUAL windowsstore)
-  list(APPEND SOURCES DXVA.cpp)
-  list(APPEND HEADERS DXVA.h)
+  list(APPEND SOURCES DXVA.cpp
+                      DXVAReadback.cpp)
+  list(APPEND HEADERS DXVA.h
+                      DXVAReadback.h)
 endif()
 
 if(TARGET ${APP_NAME_LC}::VDPAU)
@@ -27,6 +29,11 @@ endif()
 if(TARGET ${APP_NAME_LC}::VAAPI)
   list(APPEND SOURCES VAAPI.cpp)
   list(APPEND HEADERS VAAPI.h)
+endif()
+
+if(TARGET ${APP_NAME_LC}::NVDEC)
+  list(APPEND SOURCES NVDEC.cpp)
+  list(APPEND HEADERS NVDEC.h)
 endif()
 
 if(APPLE)

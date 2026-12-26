@@ -5,9 +5,9 @@
 
 The guide covers cross-compiling Kodi's dependencies and the application itself for the `wasm32-unknown-emscripten` target using **[Kodi's unified depends build system](../tools/depends/README.md)**, running the result in a browser, and packaging it for a Samsung TV. Please read it in full before you proceed to familiarize yourself with the build procedure.
 
-Installing the Tizen SDK, pairing a TV and creating the Samsung signing certificates are one-time steps documented separately in **[README.Tizen.md](README.Tizen.md)**. Binary add-ons are out of scope; they are not built for WASM.
+Installing the Tizen SDK, pairing a TV and creating the Samsung signing certificates are one-time steps documented separately in **[README.Tizen.md](README.Tizen.md)**.
 
-This guide targets **Emscripten SDK 6.0.13**. The host setup instructions have been tested only on **macOS**; other host operating systems are currently unverified.
+This guide targets **Emscripten SDK 7.0.4**. The host setup instructions have been tested only on **macOS**; other host operating systems are currently unverified.
 
 ## Table of Contents
 1. **[Document conventions](#1-document-conventions)**
@@ -66,7 +66,7 @@ Several different strategies are used to draw your attention to certain pieces o
 ## 2. Prerequisites
 * **macOS** with **Xcode Command Line Tools** installed.
 * **[Homebrew](https://brew.sh/)** (or **[MacPorts](https://www.macports.org/)**) to install the host build tools: **[Git](https://git-scm.com/)**, **[CMake](https://cmake.org/)** (3.20 or newer), **[Python 3](https://www.python.org/)**, `autoconf`, `automake`, `libtool`, `pkg-config`, `gperf` and GNU `make`.
-* The **[Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html)** at version **6.0.13** (see **[2.1. Install the Emscripten SDK](#21-install-the-emscripten-sdk)**).
+* The **[Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html)** at version **7.0.4** (see **[2.1. Install the Emscripten SDK](#21-install-the-emscripten-sdk)**).
 
 Install Xcode Command Line Tools and the remaining host tools:
 ```
@@ -80,17 +80,17 @@ brew install emscripten
 ```
 
 > [!NOTE]
-> Check the version shipped by Homebrew with `brew info emscripten`. To use the documented version **6.0.13** exactly, install it with emsdk as shown below.
+> Check the version shipped by Homebrew with `brew info emscripten`. To use the documented version **7.0.4** exactly, install it with emsdk as shown below.
 
 > [!NOTE]
 > The Tizen sockets backend needs Emscripten **6.0.10** or later, whose `freeaddrinfo()` frees every result; see **[docs/wasm/SOCKETS.md](wasm/SOCKETS.md)**. CMake warns about older versions.
 
-**Alternatively**, install **Emscripten 6.0.13** with emsdk if you need to pin an exact version or use a different host OS:
+**Alternatively**, install **Emscripten 7.0.4** with emsdk if you need to pin an exact version or use a different host OS:
 ```
 git clone https://github.com/emscripten-core/emsdk.git $HOME/emsdk
 cd $HOME/emsdk
-./emsdk install 6.0.13
-./emsdk activate 6.0.13
+./emsdk install 7.0.4
+./emsdk activate 7.0.4
 ```
 
 ### 2.2. Activate the Emscripten environment
@@ -207,11 +207,6 @@ $HOME/kodi-wasm-depends/wasm32-unknown-emscripten-release/
   target platform
 
 ```
---enable-gplv3=<yes:no>
-```
-  enable gplv3 components. (default is yes)
-
-```
 --with-target-cflags=<cflags>
 ```
   C compiler flags (target)
@@ -238,6 +233,12 @@ For WASM, the toolchain (`emcc`/`em++`) is picked up from the active Emscripten 
 **[back to top](#table-of-contents)** | **[back to section top](#4-build-tools-and-dependencies)**
 
 ## 5. Build Kodi
+To include binary add-ons, build them against the WASM depends first, for example:
+```
+make -C $HOME/kodi/tools/depends/target/binary-addons ADDONS="peripheral.joystick"
+```
+They are installed in `$HOME/kodi-wasm-depends/wasm32-unknown-emscripten-release/addons` and packed into `kodi.data`, so Kodi finds them in `/kodi/addons`. CMake looks for that folder while generating the build files, so run the generation step below again after building add-ons later.
+
 Generate the build files. CMake and the toolchain file both come from the depends build, so nothing extra has to be installed:
 ```
 make -C $HOME/kodi/tools/depends/target/cmakebuildsys BUILD_DIR=$HOME/kodi/build-wasm
@@ -254,13 +255,14 @@ Build:
 make -C $HOME/kodi/build-wasm -j$(getconf _NPROCESSORS_ONLN)
 ```
 
-The build produces three files in the build directory:
+The build produces four files in the build directory:
 
 | File | Contents |
 |---|---|
 | `kodi.js` | Emscripten loader and JS glue |
 | `kodi.wasm` | Compiled Kodi |
-| `kodi.data` | Virtual filesystem image: `addons`, `media`, `system` and `userdata` mounted at `/kodi`, plus the Python standard library |
+| `kodi.data` | Virtual filesystem image: `addons`, `media`, `system` and `userdata` mounted at `/kodi`, plus the Python standard library. It is LZ4-compressed: it stays compressed in memory and is decompressed as files are read. Its files are read-only and cannot be memory-mapped |
+| `audio_worklet_processor.js` | Audio processor, loaded by `kodi.js` as an `AudioWorklet` module |
 
 **[back to top](#table-of-contents)**
 
@@ -278,6 +280,15 @@ python3 ../tools/wasm/serve.py 0.0.0.0:8080
 ```
 
 Keep opening the launcher from `127.0.0.1` or `localhost`: over plain http, any other address is not a secure context, so the browser withholds `SharedArrayBuffer`.
+
+To open Kodi on another device, such as a phone or a tablet, serve it over https. Create a self-signed certificate once and pass it with `--cert` and `--key`. Keep both files outside the build directory, as the server serves everything in it:
+```
+mkdir -p $HOME/kodi-wasm-tls
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=kodi-wasm" -keyout $HOME/kodi-wasm-tls/key.pem -out $HOME/kodi-wasm-tls/cert.pem
+python3 ../tools/wasm/serve.py 0.0.0.0:8443 --cert $HOME/kodi-wasm-tls/cert.pem --key $HOME/kodi-wasm-tls/key.pem
+```
+
+Then open `https://<this machine's address>:8443/kodi.html` on the device and accept the browser's certificate warning. With `-DENABLE_WASM_DEV_PROXY=ON`, the proxy only answers requests from this machine; add `--allow-lan-proxy` so the device can use it, which lets any client on the LAN use it too.
 
 > [!NOTE]
 > WebGL 2 is required. Audio only starts after a first user interaction (keyboard, mouse or touch), which is the browser's autoplay policy rather than a Kodi limitation.
@@ -318,7 +329,7 @@ This section assumes **[README.Tizen.md](README.Tizen.md)** has been followed: t
 make -C $HOME/kodi/build-wasm package_tizen
 ```
 
-This assembles a complete Tizen web project in `$HOME/kodi/build-wasm/tizen_packaging/Kodi/`: the template files, `index.html` (a copy of the shared browser shell `tools/wasm/kodi.html`), `media/splash.jpg`, and the three build artifacts. The directory can also be opened directly in Tizen Studio.
+This assembles a complete Tizen web project in `$HOME/kodi/build-wasm/tizen_packaging/Kodi/`: the template files, `index.html` (a copy of the shared browser shell `tools/wasm/kodi.html`), `media/splash.jpg`, and the four build artifacts. The directory can also be opened directly in Tizen Studio.
 
 Staging needs no SDK — only the two steps below do.
 
@@ -390,14 +401,19 @@ If the launch reports `with debug 0` (`tz`) or answers `closed` (`sdb`), the TV 
 
 ## Audio and video playback
 
-Audio goes out through a Web Audio `AudioWorklet` (`-sAUDIO_WORKLET` and `-sWASM_WORKERS`, which need the same COOP/COEP headers as pthreads). Video decoding uses the browser's WebCodecs decoder for streams it supports, and FFmpeg otherwise.
+Audio goes out through a Web Audio `AudioWorklet` whose JavaScript processor reads Kodi's ring buffer from the shared wasm memory. Video decoding uses the browser's WebCodecs decoder for streams it supports, and FFmpeg otherwise.
 
-Two browser rules show up as behaviour:
-
-- Audio only starts after the first user interaction (keyboard, mouse or touch); this is the browser's autoplay policy.
-- `-sSINGLE_FILE` is not compatible with Emscripten's Audio Worklet path.
+Audio only starts after the first user interaction (keyboard, mouse or touch); this is the browser's autoplay policy.
 
 For manual validation use at least one H.264 MP4 and one VP9 WebM sample and check that playback starts in sync, that pause/resume and repeated seeks keep lip-sync, and that end of stream drains cleanly.
+
+## Folders of this device
+
+In a browser with the File System Access API (desktop Chromium browsers), the file browser has an **Add folder from this device...** entry next to **Add network location...**. It opens the browser's folder picker; the chosen folder then appears among the local drives as `device://<folder name>/` and can be added as a source. **Remove** in its context menu there makes Kodi forget the folder. This is also the way to play from a network share: mount it in the operating system and choose the mounted folder.
+
+The browser keeps the access for later sessions and may ask to confirm it again. Access is read-only. The browser refuses some folders, such as the home folder, the desktop and the documents and downloads folders; their subfolders are accepted.
+
+On a Samsung TV there is no folder picker. The USB storages plugged into the TV are listed as removable drives instead, as `device://<storage label>/` (for example `device://removable_sda1/`). The TV does not report the volume name, so a drive shows under the name of its mount point, such as `USBDriveA1`. This uses the Tizen Filesystem API with the `filesystem.read` and `externalstorage` privileges, and `filesystem.write` to be told when a storage is plugged in or removed, all declared in `tools/wasm/tizen/config.xml.in`. Access is read-only.
 
 ## Samsung TV information
 
@@ -416,4 +432,3 @@ In an ordinary browser none of these APIs exist; the network page then shows loo
 ## Known Incomplete Areas
 
 - Some dependency recipes still need WASM validation/tuning in `tools/depends/target/*`.
-- Binary add-ons are not built for the WASM target.

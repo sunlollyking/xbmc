@@ -11,6 +11,9 @@
 
 #include "filesystem/SpecialProtocol.h"
 #include "interfaces/python/AddonPythonInvoker.h"
+#ifdef HAS_WEB_INTERFACE
+#include "network/httprequesthandler/python/HTTPPythonWsgiInvoker.h"
+#endif
 
 #include <gtest/gtest.h>
 
@@ -31,6 +34,9 @@ protected:
   static void SetUpTestSuite()
   {
     CAddonPythonInvoker::GlobalInitializeModules();
+#ifdef HAS_WEB_INTERFACE
+    CHTTPPythonWsgiInvoker::GlobalInitializeModules();
+#endif
 
     PyConfig config;
     PyConfig_InitPythonConfig(&config);
@@ -45,8 +51,13 @@ protected:
     // a failed init leaves no usable interpreter; the tests skip rather than run in that process state
     s_pythonUp = !PyStatus_Exception(status);
     // first import must run in the main interpreter: the binding types are created once per process and the main interpreter is the one never destroyed
+    // all of them are imported, as the XBPython constructor does: they share template functions, each of which needs the module that the linker took it from
     if (s_pythonUp)
-      s_mainImportOk = RunPy("import xbmc, xbmcgui, xbmcplugin, xbmcaddon, xbmcvfs, xbmcdrm\n");
+      s_mainImportOk = RunPy("import xbmc, xbmcgui, xbmcplugin, xbmcaddon, xbmcvfs, xbmcdrm\n"
+#ifdef HAS_WEB_INTERFACE
+                             "import xbmcwsgi\n"
+#endif
+      );
   }
 
   // no TearDownTestSuite: Py_Finalize would destroy the process-wide binding types
@@ -93,6 +104,32 @@ li = Item('sub', '', '', True, extra=7)
 assert li.getLabel() == 'sub', li.getLabel()
 assert li.extra == 7
 )py"));
+}
+
+// a class defined in Python sets its own class attributes; the wrapped types still refuse them
+TEST_F(TestPythonBindings, SubclassSetsClassAttributes)
+{
+#if PY_VERSION_HEX < 0x030A0000
+  GTEST_SKIP() << "the wrapped types are told apart by Py_TPFLAGS_IMMUTABLETYPE, which is 3.10+";
+#else
+  if (!s_pythonUp)
+    GTEST_SKIP() << "python runtime not initialized";
+  ASSERT_TRUE(s_mainImportOk);
+  EXPECT_TRUE(RunPy(R"py(
+import xbmc
+class Watcher(xbmc.Player):
+    stops = 0
+Watcher.stops += 1
+Watcher.extra = 'set'
+assert Watcher.stops == 1 and Watcher.extra == 'set'
+try:
+    xbmc.Player.stops = 1
+except AttributeError:
+    pass
+else:
+    raise AssertionError('xbmc.Player took a class attribute')
+)py"));
+#endif
 }
 
 // the service addon idiom: an __init__ that never calls super() must still yield a constructed C++ object

@@ -21,6 +21,8 @@
 #include "application/ApplicationPlayer.h"
 #include "dialogs/GUIDialogKaiToast.h"
 #include "dialogs/GUIDialogPlayEject.h"
+#include "filesystem/AddonsDirectory.h"
+#include "filesystem/AddonsPaths.h"
 #ifdef HAVE_LIBBLURAY
 #include "filesystem/BlurayDirectory.h"
 #include "filesystem/BlurayDiscCache.h"
@@ -47,7 +49,7 @@
 #include "utils/XBMCTinyXML2.h"
 #include "utils/XMLUtils.h"
 #include "utils/log.h"
-#include "video/VideoDatabase.h"
+#include "video/VideoLibrary.h"
 
 #ifdef HAS_OPTICAL_DRIVE
 #ifndef TARGET_WINDOWS
@@ -376,6 +378,30 @@ void CMediaManager::GetRemovableDrives(std::vector<CMediaSource>& removableDrive
     m_platformStorage->GetRemovableDrives(removableDrives);
 }
 
+bool CMediaManager::CanAddLocalDrive()
+{
+  std::unique_lock lock(m_CritSecStorageProvider);
+  return m_platformStorage && m_platformStorage->CanAddLocalDrive();
+}
+
+bool CMediaManager::AddLocalDrive(CMediaSource& drive)
+{
+  // Not under the lock, which the GUI thread needs while the user answers
+  return m_platformStorage && m_platformStorage->AddLocalDrive(drive);
+}
+
+bool CMediaManager::CanRemoveLocalDrive(const std::string& path)
+{
+  std::unique_lock lock(m_CritSecStorageProvider);
+  return m_platformStorage && m_platformStorage->CanRemoveLocalDrive(path);
+}
+
+bool CMediaManager::RemoveLocalDrive(const std::string& path)
+{
+  std::unique_lock lock(m_CritSecStorageProvider);
+  return m_platformStorage && m_platformStorage->RemoveLocalDrive(path);
+}
+
 void CMediaManager::GetNetworkLocations(std::vector<CMediaSource>& locations, bool autolocations)
 {
   for (unsigned int i = 0; i < m_locations.size(); i++)
@@ -492,51 +518,20 @@ bool CMediaManager::SetLocationPath(const std::string& oldPath, const std::strin
 
 void CMediaManager::LoadAddonSources() const
 {
-  if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVirtualShares)
-  {
-    for (const MediaSection section :
-         {MediaSection::VIDEO, MediaSection::PROGRAMS, MediaSection::PICTURES, MediaSection::MUSIC,
-          MediaSection::GAMES})
-      CMediaSourceSettings::GetInstance().AddShare(section, GetRootAddonTypeSource(section));
-  }
-}
+  if (!CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVirtualShares)
+    return;
 
-CMediaSource CMediaManager::GetRootAddonTypeSource(MediaSection section) const
-{
   auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
-  switch (section)
+  for (const KODI::ADDONS::SectionSource& entry : KODI::ADDONS::SECTION_SOURCES)
   {
-    case MediaSection::PROGRAMS:
-      return ComputeRootAddonTypeSource("executable", localizeStrings.Get(1043),
-                                        "DefaultAddonProgram.png");
-    case MediaSection::VIDEO:
-      return ComputeRootAddonTypeSource("video", localizeStrings.Get(1037),
-                                        "DefaultAddonVideo.png");
-    case MediaSection::MUSIC:
-      return ComputeRootAddonTypeSource("audio", localizeStrings.Get(1038),
-                                        "DefaultAddonMusic.png");
-    case MediaSection::PICTURES:
-      return ComputeRootAddonTypeSource("image", localizeStrings.Get(1039),
-                                        "DefaultAddonPicture.png");
-    case MediaSection::GAMES:
-      return ComputeRootAddonTypeSource("game", localizeStrings.Get(35049), "DefaultAddonGame.png");
-    case MediaSection::FILES:
-      break;
+    CMediaSource source;
+    source.strPath = XFILE::CAddonsDirectory::SourcesPathOf(entry.section);
+    source.strName = localizeStrings.Get(entry.label);
+    source.m_strThumbnailImage = entry.icon;
+    source.m_iDriveType = SourceType::VPATH;
+    source.m_ignore = true;
+    CMediaSourceSettings::GetInstance().AddShare(entry.section, source);
   }
-  return {};
-}
-
-CMediaSource CMediaManager::ComputeRootAddonTypeSource(const std::string& type,
-                                                       const std::string& label,
-                                                       const std::string& thumb) const
-{
-  CMediaSource source;
-  source.strPath = "addons://sources/" + type + "/";
-  source.strName = label;
-  source.m_strThumbnailImage = thumb;
-  source.m_iDriveType = SourceType::VPATH;
-  source.m_ignore = true;
-  return source;
 }
 
 void CMediaManager::AddAutoSource(const CMediaSource &share, bool bAutorun)
@@ -1146,6 +1141,11 @@ std::string CMediaManager::GetDiskUniqueId(const std::string& devicePath)
   return strID;
 }
 
+std::string CMediaManager::GetRemovableBlurayPlaylist(const std::string& discId) const
+{
+  return KODI::VIDEO::LIBRARY::GetRemovableBlurayPath(discId);
+}
+
 bool CMediaManager::HasMediaBlurayPlaylist(const std::string& devicePath)
 {
 #ifdef HAVE_LIBBLURAY
@@ -1168,15 +1168,9 @@ bool CMediaManager::HasMediaBlurayPlaylist(const std::string& devicePath)
     if (!GetCdInfo("", true, true))
       return false;
 #endif
-    const std::string blurayPath{GetDiskUniqueId()};
-    CVideoDatabase db;
-    if (db.Open())
-    {
-      const std::string path{db.GetRemovableBlurayPath(blurayPath)};
-      db.Close();
-      m_hasBlurayPlaylist = path.empty() ? HasBlurayPlaylist::NO : HasBlurayPlaylist::YES;
-      return !path.empty();
-    }
+    const std::string path{GetRemovableBlurayPlaylist(GetDiskUniqueId())};
+    m_hasBlurayPlaylist = path.empty() ? HasBlurayPlaylist::NO : HasBlurayPlaylist::YES;
+    return !path.empty();
   }
   m_hasBlurayPlaylist = HasBlurayPlaylist::NO;
 #endif
@@ -1797,12 +1791,12 @@ bool CMediaManager::playStubFile(const CFileItem& item)
   strLine2 = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(436).c_str();
 
   CXBMCTinyXML2 discStubXML;
-  if (discStubXML.LoadFile(item.GetPath()))
+  if (discStubXML.LoadFile(item.GetDynPath()))
   {
     auto* pRootElement = discStubXML.RootElement();
     if (!pRootElement || StringUtils::CompareNoCase(pRootElement->Value(), "discstub") != 0)
       CLog::Log(LOGINFO, "No <discstub> node found for {}. Using default info dialog message",
-                item.GetPath());
+                item.GetDynPath());
     else
     {
       XMLUtils::GetString(pRootElement, "title", strLine1);

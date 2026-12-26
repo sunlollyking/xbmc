@@ -36,6 +36,7 @@
 #include "guilib/guiinfo/GUIInfoLabels.h"
 #include "guilib/guiinfo/LibraryGUIInfo.h"
 #include "guilib/WindowIDs.h"
+#include "interfaces/AnnouncementEvents.h"
 #include "interfaces/AnnouncementManager.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
@@ -489,7 +490,7 @@ void CGameInfoScanner::Process()
   }
 
   auto& announcer = *CServiceBroker::GetAnnouncementManager();
-  announcer.Announce(ANNOUNCEMENT::GameLibrary, "OnScanStarted");
+  announcer.Announce(ANNOUNCEMENT::GameLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::ScanStarted{}});
 
   const std::set<std::string, std::less<>> roots = m_pathsToScan;
   for (const std::string& root : roots)
@@ -502,7 +503,7 @@ void CGameInfoScanner::Process()
   if (m_bRunning)
     RefreshProgress();
 
-  announcer.Announce(ANNOUNCEMENT::GameLibrary, "OnScanFinished");
+  announcer.Announce(ANNOUNCEMENT::GameLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::ScanFinished{}});
   CLog::Log(LOGINFO, "GAME: Scan finished: {} games added, {} identified", m_added, m_identified);
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetLibraryInfoProvider().ResetLibraryBools();
 

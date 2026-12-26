@@ -38,9 +38,10 @@
 #include "guilib/guiinfo/GUIInfoLabels.h"
 #include "imagefiles/ImageFileURL.h"
 #include "interfaces/AnnouncementManager.h"
+#include "language/LanguageTag.h"
+#include "media/LibraryQuery.h"
 #include "messaging/helpers/DialogOKHelper.h"
 #include "music/Artist.h"
-#include "playlists/SmartPlayList.h"
 #include "profiles/ProfileManager.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
@@ -61,6 +62,7 @@
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
+#include "utils/XBMCTinyXML2.h"
 #include "utils/XMLUtils.h"
 #include "utils/log.h"
 #include "video/VideoDatabaseColumns.h"
@@ -80,6 +82,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <set>
 #include <string>
@@ -108,6 +111,59 @@ constexpr int LIST_DETAILS{VideoDbDetailsCast | VideoDbDetailsTag | VideoDbDetai
                            VideoDbDetailsUniqueID | VideoDbDetailsShowLink | VideoDbDetailsStream};
 // IN lists stay below the sizes where MariaDB and MySQL switch query plans
 constexpr size_t LIST_DETAILS_CHUNK{500};
+
+// The table a browse kind's names are in, linked to media by <table>_link. People are all in
+// actor, so for them it names only the link: director_link.
+const char* NavTableOf(MEDIA::TYPE kind)
+{
+  switch (kind)
+  {
+    case MEDIA::TYPE::GENRE:
+      return "genre";
+    case MEDIA::TYPE::COUNTRY:
+      return "country";
+    case MEDIA::TYPE::STUDIO:
+      return "studio";
+    case MEDIA::TYPE::TAG:
+      return "tag";
+    case MEDIA::TYPE::ACTOR:
+      return "actor";
+    case MEDIA::TYPE::DIRECTOR:
+      return "director";
+    case MEDIA::TYPE::WRITER:
+      return "writer";
+    default:
+      return "";
+  }
+}
+
+// The file a play count is kept for, as SetPlayCount and AddFile find it
+std::string PlayCountFileOf(const CFileItem& item)
+{
+  if (URIUtils::IsPlugin(item.GetPath()))
+    return item.GetPath();
+  if (CUtil::UseDynPathForAddOrUpdate(item))
+    return item.GetDynPath();
+  if (IsVideoDb(item) && item.HasVideoInfoTag())
+    return item.GetVideoInfoTag()->GetPath();
+  return item.GetPath();
+}
+
+// As JSON-RPC hands out paths elsewhere, files are announced without credentials
+void AnnouncePlayCountChanged(const std::string& file, int playCount)
+{
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::FilesEvent{ANNOUNCEMENT::EVENT::FILES::PlayCountChanged{
+          .file = CURL(file).GetWithoutUserDetails(), .playCount = playCount}});
+}
+
+void AnnounceResumePointChanged(const std::string& file, const CBookmark& resumePoint)
+{
+  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::FilesEvent{
+      ANNOUNCEMENT::EVENT::FILES::ResumePointChanged{.file = CURL(file).GetWithoutUserDetails(),
+                                                     .position = resumePoint.timeInSeconds,
+                                                     .total = resumePoint.totalTimeInSeconds}});
+}
 
 // zip:// (native) and archive:// (vfs addon) paths refer to the same archive
 std::string GetArchiveAliasPath(const std::string& path)
@@ -192,6 +248,19 @@ CTextureCache::UncachedImage UncachedArt(bool cachedByScan)
     return CTextureCache::UncachedImage::SKIP;
   return cachedByScan ? CTextureCache::UncachedImage::CACHE : CTextureCache::UncachedImage::COPY;
 }
+
+// Each folder below a path looks its scraper up again, so a missing one is logged only once
+void LogMissingScraper(const std::string& scraperID)
+{
+  static std::mutex mutex;
+  static std::set<std::string, std::less<>> logged;
+  std::unique_lock lock{mutex};
+  if (logged.insert(scraperID).second)
+    CLog::Log(LOGWARNING,
+              "Scraper add-on '{}' isn't installed or is disabled, so the paths set to it have no "
+              "scraper",
+              scraperID);
+}
 } // unnamed namespace
 
 CVideoDatabase::FileInformation::FileInformation(std::string&& newPath,
@@ -227,6 +296,11 @@ void CVideoDatabase::CreateTables()
 void CVideoDatabase::CreateAnalytics()
 {
   KODI::DATABASE::CVideoDatabaseDDL::CreateAnalytics(*this);
+
+  // An actor is looked up by name regardless of case, which sqlite's own index of the names can't
+  // serve. MySQL's is case-insensitive already.
+  if (m_sqlite)
+    m_pDS->exec("CREATE INDEX ix_actor_2 ON actor (name COLLATE NOCASE)");
 }
 
 //********************************************************************************************************************************
@@ -470,13 +544,13 @@ bool CVideoDatabase::GetSubPaths(const std::string& basepath,
       filePath = filePath.substr(udfPrefixLength); // Remove udf://
 
       // Return encoded media paths for content removal
-      // clang format-off
+      // clang-format off
       for (const std::string& prefix : {blurayIsoPath, "bluray://" + filePath, "zip://" + filePath,
                                         "rar://" + filePath, "archive://" + filePath})
       {
         sql += " OR " + startsWith(prefix);
       }
-      // clang format-on
+      // clang-format on
     }
 
     m_pDS->query(sql);
@@ -750,7 +824,7 @@ int CVideoDatabase::AddOrUpdateFile(const std::string& fileAndPath,
   std::string sql;
   try
   {
-    const CDateTime finalDateAdded{GetDateAdded(fileAndPath, fileInfo.m_dateAdded)};
+    const CDateTime finalDateAdded{DateAddedOf(fileAndPath, fileInfo.m_dateAdded)};
 
     std::string strFileName;
     std::string strPath;
@@ -1150,6 +1224,12 @@ std::string CVideoDatabase::GetRemovableBlurayPath(std::string originalPath)
   return {};
 }
 
+bool CVideoDatabase::GetDiscResumeBookMark(const std::string& discId, CBookmark& bookmark)
+{
+  const std::string playlist{GetRemovableBlurayPath(discId)};
+  return GetResumeBookMark(playlist.empty() ? discId : playlist, bookmark);
+}
+
 //********************************************************************************************************************************
 int CVideoDatabase::GetMovieId(const std::string& strFilenameAndPath)
 {
@@ -1478,7 +1558,7 @@ bool CVideoDatabase::AddPathToTvShow(int idShow,
   // Check if this path is already added
   int idPath = GetPathId(path);
   if (idPath < 0)
-    idPath = AddPath(path, URIUtils::GetParentPath(path), GetDateAdded(path, dateAdded));
+    idPath = AddPath(path, URIUtils::GetParentPath(path), DateAddedOf(path, dateAdded));
 
   return ExecuteQuery(PrepareSQL("REPLACE INTO tvshowlinkpath(idShow, idPath) VALUES (%i,%i)", idShow, idPath));
 }
@@ -1564,7 +1644,9 @@ int CVideoDatabase::AddToTable(const std::string& table, const std::string& firs
     if (nullptr == m_pDS)
       return -1;
 
-    std::string strSQL = PrepareSQL("select %s from %s where %s like '%s'", firstField.c_str(), table.c_str(), secondField.c_str(), value.substr(0, 255).c_str());
+    std::string strSQL =
+        PrepareSQL("SELECT %s FROM %s WHERE %s = '%s' COLLATE NOCASE", firstField.c_str(),
+                   table.c_str(), secondField.c_str(), value.substr(0, 255).c_str());
     m_pDS->query(strSQL);
     if (m_pDS->num_rows() == 0)
     {
@@ -1737,6 +1819,22 @@ int CVideoDatabase::AddUniqueIDs(int mediaId, MEDIA::TYPE mediaType, const CVide
   return uniqueid;
 }
 
+int CVideoDatabase::AddSetForMovie(const std::string& name, int idMovie)
+{
+  const int idSet{AddSet(name)};
+  if (idSet < 0)
+    return -1;
+
+  if (KODI::ART::Artwork setArt;
+      GetArtForItem(idSet, MEDIA::TYPE::VIDEO_COLLECTION, setArt) && setArt.empty())
+  {
+    KODI::ART::Artwork movieArt;
+    GetArtForItem(idMovie, MEDIA::TYPE::MOVIE, movieArt);
+    SetArtForItem(idSet, MEDIA::TYPE::VIDEO_COLLECTION, movieArt);
+  }
+  return idSet;
+}
+
 int CVideoDatabase::AddSet(const std::string& strSet,
                            const std::string& strOverview /* = "" */,
                            const std::string& strOriginalSet /* = "" */,
@@ -1800,6 +1898,15 @@ int CVideoDatabase::AddTag(const std::string& name)
   return AddToTable("tag", "tag_id", "name", name);
 }
 
+bool CVideoDatabase::HasTag(const std::string& name, MEDIA::TYPE type) const
+{
+  return !GetSingleValue("tag", "tag.tag_id",
+                         PrepareSQL("tag.name = '%s' AND tag.tag_id IN (SELECT tag_link.tag_id "
+                                    "FROM tag_link WHERE tag_link.media_type = '%s')",
+                                    name.c_str(), MEDIA::NameOf(type).c_str()))
+              .empty();
+}
+
 int CVideoDatabase::AddActor(const std::string& name, const std::string& thumbURLs, const std::string &thumb)
 {
   try
@@ -1814,7 +1921,8 @@ int CVideoDatabase::AddActor(const std::string& name, const std::string& thumbUR
     std::string trimmedName = name;
     StringUtils::Trim(trimmedName);
 
-    std::string strSQL=PrepareSQL("select actor_id from actor where name like '%s'", trimmedName.substr(0, 255).c_str());
+    std::string strSQL = PrepareSQL("SELECT actor_id FROM actor WHERE name = '%s' COLLATE NOCASE",
+                                    trimmedName.substr(0, 255).c_str());
     m_pDS->query(strSQL);
     if (m_pDS->num_rows() == 0)
     {
@@ -1837,7 +1945,7 @@ int CVideoDatabase::AddActor(const std::string& name, const std::string& thumbUR
     }
     // add artwork
     if (!thumb.empty())
-      SetArtForItem(idActor, "actor", ART::TYPE::THUMB, thumb);
+      SetArtForItem(idActor, NameOf(MEDIA::TYPE::ACTOR), ART::TYPE::THUMB, thumb);
     return idActor;
   }
   catch (...)
@@ -1961,6 +2069,73 @@ void CVideoDatabase::RemoveTagFromItem(int media_id, int tag_id, MEDIA::TYPE typ
   RemoveFromLinkTable(media_id, type, "tag", tag_id);
 }
 
+bool CVideoDatabase::AddTagToItems(int idTag, const std::vector<int>& idItems, MEDIA::TYPE type)
+{
+  if (!m_pDB || type == MEDIA::TYPE::NONE)
+    return false;
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+  for (const int idItem : idItems)
+    AddTagToItem(idItem, idTag, type);
+  return inTransaction || CommitTransaction();
+}
+
+bool CVideoDatabase::RemoveTagFromItems(int idTag,
+                                        const std::vector<int>& idItems,
+                                        MEDIA::TYPE type)
+{
+  if (!m_pDB || type == MEDIA::TYPE::NONE)
+    return false;
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+  for (const int idItem : idItems)
+    RemoveTagFromItem(idItem, idTag, type);
+  return inTransaction || CommitTransaction();
+}
+
+bool CVideoDatabase::GetVideosForTag(MEDIA::TYPE type, int idTag, bool tagged, CFileItemList& items)
+{
+  std::string baseDir;
+  switch (type)
+  {
+    case MEDIA::TYPE::MOVIE:
+      baseDir = VIDEO::DB_PATH::MOVIE_TITLES;
+      break;
+    case MEDIA::TYPE::TV_SHOW:
+      baseDir = VIDEO::DB_PATH::TVSHOW_TITLES;
+      break;
+    case MEDIA::TYPE::MUSIC_VIDEO:
+      baseDir = VIDEO::DB_PATH::MUSICVIDEO_TITLES;
+      break;
+    default:
+      return false;
+  }
+
+  CVideoDbUrl videoUrl;
+  if (!videoUrl.FromString(baseDir))
+    return false;
+
+  Filter filter;
+  if (idTag > 0)
+  {
+    if (tagged)
+      videoUrl.AddOption("tagid", idTag);
+    else
+    {
+      const std::string name{NameOf(type)};
+      filter.where =
+          PrepareSQL("%s_view.%s NOT IN (SELECT tag_link.media_id FROM tag_link WHERE "
+                     "tag_link.tag_id = %d AND tag_link.media_type = '%s')",
+                     name.c_str(), std::string{IdColumnOf(type)}.c_str(), idTag, name.c_str());
+    }
+  }
+  return GetSortedVideos(type, videoUrl.ToString(), SortDescription(), items, filter);
+}
+
 void CVideoDatabase::RemoveTagsFromItem(int media_id, MEDIA::TYPE type)
 {
   if (type == MEDIA::TYPE::NONE)
@@ -1981,6 +2156,8 @@ void CVideoDatabase::AddCast(int mediaId, MEDIA::TYPE mediaType,
   for (const auto &i : cast)
   {
     int idActor = AddActor(i.strName, i.thumbUrl.GetData(), i.thumb);
+    if (idActor < 0)
+      continue;
     AddLinkToActor(mediaId, mediaType, idActor, i.strRole, i.order >= 0 ? i.order : ++order);
   }
 }
@@ -1994,10 +2171,27 @@ bool CVideoDatabase::LoadVideoInfo(const std::string& strFilenameAndPath, CVideo
     return true;
   if (GetMusicVideoInfo(strFilenameAndPath, details))
     return true;
+
+  // A version's file is found as its movie, an extra's is not
+  if (const VideoAssetInfo asset{GetVideoVersionInfo(strFilenameAndPath)};
+      asset.IsAsset(VideoAssetType::EXTRA) && asset.m_mediaType == MEDIA::TYPE::MOVIE)
+  {
+    CVideoInfoTag owner;
+    if (GetMovieInfo("", owner, asset.m_idMedia, -1, -1, VideoDbDetailsNone))
+      return GetVideoAssetInfo(asset.m_idFile, asset.m_assetTypeId, asset.m_assetTypeName,
+                               VideoAssetType::EXTRA, owner, details);
+  }
+
   if (GetFileInfo(strFilenameAndPath, details))
     return true;
 
   return false;
+}
+
+bool CVideoDatabase::HasVideoInfo(const CFileItem& item)
+{
+  return HasMovieInfo(item.GetDynPath()) || HasTvShowInfo(URIUtils::GetDirectory(item.GetPath())) ||
+         HasEpisodeInfo(item.GetDynPath()) || HasMusicVideoInfo(item.GetDynPath());
 }
 
 bool CVideoDatabase::HasMovieInfo(const std::string& strFilenameAndPath)
@@ -2166,7 +2360,8 @@ void CVideoDatabase::GetMusicVideosByArtist(const std::string& strArtist, CFileI
       return;
 
     std::string strSQL;
-    if (strArtist.empty())  //! @todo SMARTPLAYLISTS what is this here for???
+    //! @todo an empty artist lists every music video with an actor; confirm that is intended
+    if (strArtist.empty())
       strSQL=PrepareSQL("select distinct * from musicvideo_view join actor_link on actor_link.media_id=musicvideo_view.idMVideo AND actor_link.media_type='musicvideo' join actor on actor.actor_id=actor_link.actor_id");
     else // same artist OR same director
       strSQL = PrepareSQL(
@@ -2203,16 +2398,27 @@ bool CVideoDatabase::GetMovieInfo(const std::string& strFilenameAndPath,
                                   int idFile /* = -1 */,
                                   int getDetails /* = VideoDbDetailsAll */)
 {
+  return TryGetMovieInfo(strFilenameAndPath, details, idMovie, idVersion, idFile, getDetails) ==
+         GetResult::Ok;
+}
+
+CVideoDatabase::GetResult CVideoDatabase::TryGetMovieInfo(const std::string& strFilenameAndPath,
+                                                          CVideoInfoTag& details,
+                                                          int idMovie /* = -1 */,
+                                                          int idVersion /* = -1 */,
+                                                          int idFile /* = -1 */,
+                                                          int getDetails /* = VideoDbDetailsAll */)
+{
   try
   {
     if (m_pDB == nullptr || m_pDS == nullptr)
-      return false;
+      return GetResult::Error;
 
     if (idMovie < 0)
       idMovie = GetMovieId(strFilenameAndPath);
 
     if (idMovie < 0)
-      return false;
+      return GetResult::NotFound;
 
     std::string sql;
     // a file named by its path rather than by its id
@@ -2246,7 +2452,7 @@ bool CVideoDatabase::GetMovieInfo(const std::string& strFilenameAndPath,
       sql = defaultVersion;
 
     if (!m_pDS->query(sql))
-      return false;
+      return GetResult::Error;
 
     // The file of a disc image left by a refresh that found its movie on the disc's playlists is
     // none of the movie's, so the movie found by those playlists is read through its default
@@ -2254,17 +2460,17 @@ bool CVideoDatabase::GetMovieInfo(const std::string& strFilenameAndPath,
     {
       m_pDS->close();
       if (!m_pDS->query(defaultVersion))
-        return false;
+        return GetResult::Error;
     }
 
     details = GetDetailsForMovie(*m_pDS, getDetails);
-    return !details.IsEmpty();
+    return details.IsEmpty() ? GetResult::NotFound : GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}, {}, {}) failed", strFilenameAndPath, idMovie, idFile);
   }
-  return false;
+  return GetResult::Error;
 }
 
 std::string CVideoDatabase::GetMovieTitle(int idMovie)
@@ -2287,26 +2493,35 @@ bool CVideoDatabase::GetTvShowInfo(const std::string& strPath,
                                    CFileItem* item /* = nullptr */,
                                    int getDetails /* = VideoDbDetailsAll */)
 {
+  return TryGetTvShowInfo(strPath, details, idTvShow, item, getDetails) == GetResult::Ok;
+}
+
+CVideoDatabase::GetResult CVideoDatabase::TryGetTvShowInfo(const std::string& strPath,
+                                                           CVideoInfoTag& details,
+                                                           int idTvShow /* = -1 */,
+                                                           CFileItem* item /* = nullptr */,
+                                                           int getDetails /* = VideoDbDetailsAll */)
+{
   try
   {
     if (m_pDB == nullptr || m_pDS == nullptr)
-      return false;
+      return GetResult::Error;
 
     if (idTvShow < 0)
       idTvShow = GetTvShowId(strPath);
-    if (idTvShow < 0) return false;
+    if (idTvShow < 0) return GetResult::NotFound;
 
     std::string sql = PrepareSQL("SELECT * FROM tvshow_view WHERE idShow=%i GROUP BY idShow", idTvShow);
     if (!m_pDS->query(sql))
-      return false;
+      return GetResult::Error;
     details = GetDetailsForTvShow(*m_pDS, getDetails, item);
-    return !details.IsEmpty();
+    return details.IsEmpty() ? GetResult::NotFound : GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", strPath);
   }
-  return false;
+  return GetResult::Error;
 }
 
 bool CVideoDatabase::GetSeasonInfo(const std::string& path,
@@ -2336,38 +2551,36 @@ bool CVideoDatabase::GetSeasonInfo(const std::string& path,
   return false;
 }
 
-bool CVideoDatabase::GetSeasonInfo(int idSeason, CVideoInfoTag& details, bool allDetails /* = true */)
-{
-  return GetSeasonInfo(idSeason, details, allDetails, nullptr);
-}
-
-bool CVideoDatabase::GetSeasonInfo(int idSeason, CVideoInfoTag& details, CFileItem* item)
-{
-  return GetSeasonInfo(idSeason, details, true, item);
-}
-
 bool CVideoDatabase::GetSeasonInfo(int idSeason,
                                    CVideoInfoTag& details,
-                                   bool allDetails,
-                                   CFileItem* item)
+                                   CFileItem* item /* = nullptr */,
+                                   bool allDetails /* = true */)
+{
+  return TryGetSeasonInfo(idSeason, details, item, allDetails) == GetResult::Ok;
+}
+
+CVideoDatabase::GetResult CVideoDatabase::TryGetSeasonInfo(int idSeason,
+                                                           CVideoInfoTag& details,
+                                                           CFileItem* item /* = nullptr */,
+                                                           bool allDetails /* = true */)
 {
   if (idSeason < 0)
-    return false;
+    return GetResult::NotFound;
 
   try
   {
     if (!m_pDB || !m_pDS)
-      return false;
+      return GetResult::Error;
 
     const std::string sql = PrepareSQL("SELECT idSeason, idShow, season, name, userrating, plot "
                                        "FROM seasons WHERE idSeason = %i",
                                        idSeason);
 
     if (!m_pDS->query(sql))
-      return false;
+      return GetResult::Error;
 
     if (m_pDS->num_rows() != 1)
-      return false;
+      return GetResult::NotFound;
 
     if (allDetails)
     {
@@ -2377,13 +2590,13 @@ bool CVideoDatabase::GetSeasonInfo(int idSeason,
       m_pDS->close();
 
       if (idShow < 0)
-        return false;
+        return GetResult::Error;
 
       CFileItemList seasons;
       if (!GetSeasonsNav(StringUtils::Format("{}{}/", VIDEO::DB_PATH::TVSHOW_TITLES, idShow), seasons, -1,
                          -1, -1, -1, idShow, false) ||
           seasons.Size() <= 0)
-        return false;
+        return GetResult::Error;
 
       for (int index = 0; index < seasons.Size(); index++)
       {
@@ -2392,12 +2605,12 @@ bool CVideoDatabase::GetSeasonInfo(int idSeason,
         {
           details = *season->GetVideoInfoTag();
           if (item)
-            *item = *season;
-          return true;
+            *item = item->GetPath().empty() ? *season : CFileItem{*season, item->GetPath()};
+          return GetResult::Ok;
         }
       }
 
-      return false;
+      return GetResult::Error;
     }
 
     const int season = m_pDS->fv(2).get_asInt();
@@ -2423,13 +2636,13 @@ bool CVideoDatabase::GetSeasonInfo(int idSeason,
     details.m_iIdShow = m_pDS->fv(1).get_asInt();
     details.m_strPlot = m_pDS->fv(5).get_asString();
 
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idSeason);
   }
-  return false;
+  return GetResult::Error;
 }
 
 bool CVideoDatabase::GetEpisodeBasicInfo(const std::string& strFilenameAndPath, CVideoInfoTag& details, int idEpisode /* = -1 */)
@@ -2460,94 +2673,140 @@ bool CVideoDatabase::GetEpisodeBasicInfo(const std::string& strFilenameAndPath, 
 
 bool CVideoDatabase::GetEpisodeInfo(const std::string& strFilenameAndPath, CVideoInfoTag& details, int idEpisode /* = -1 */, int getDetails /* = VideoDbDetailsAll */)
 {
+  return TryGetEpisodeInfo(strFilenameAndPath, details, idEpisode, getDetails) == GetResult::Ok;
+}
+
+CVideoDatabase::GetResult CVideoDatabase::TryGetEpisodeInfo(
+    const std::string& strFilenameAndPath,
+    CVideoInfoTag& details,
+    int idEpisode /* = -1 */,
+    int getDetails /* = VideoDbDetailsAll */)
+{
   try
   {
     if (m_pDB == nullptr || m_pDS == nullptr)
-      return false;
+      return GetResult::Error;
 
     if (idEpisode < 0)
       idEpisode = GetEpisodeId(strFilenameAndPath, details.m_iEpisode, details.m_iSeason);
-    if (idEpisode < 0) return false;
+    if (idEpisode < 0) return GetResult::NotFound;
 
     std::string sql = PrepareSQL("select * from episode_view where idEpisode=%i",idEpisode);
     if (!m_pDS->query(sql))
-      return false;
+      return GetResult::Error;
     details = GetDetailsForEpisode(*m_pDS, getDetails);
-    return !details.IsEmpty();
+    return details.IsEmpty() ? GetResult::NotFound : GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", strFilenameAndPath);
   }
-  return false;
+  return GetResult::Error;
 }
 
 bool CVideoDatabase::GetMusicVideoInfo(const std::string& strFilenameAndPath, CVideoInfoTag& details, int idMVideo /* = -1 */, int getDetails /* = VideoDbDetailsAll */)
 {
+  return TryGetMusicVideoInfo(strFilenameAndPath, details, idMVideo, getDetails) == GetResult::Ok;
+}
+
+CVideoDatabase::GetResult CVideoDatabase::TryGetMusicVideoInfo(
+    const std::string& strFilenameAndPath,
+    CVideoInfoTag& details,
+    int idMVideo /* = -1 */,
+    int getDetails /* = VideoDbDetailsAll */)
+{
   try
   {
     if (m_pDB == nullptr || m_pDS == nullptr)
-      return false;
+      return GetResult::Error;
 
     if (idMVideo < 0)
       idMVideo = GetMusicVideoId(strFilenameAndPath);
-    if (idMVideo < 0) return false;
+    if (idMVideo < 0) return GetResult::NotFound;
 
     std::string sql = PrepareSQL("select * from musicvideo_view where idMVideo=%i", idMVideo);
     if (!m_pDS->query(sql))
-      return false;
+      return GetResult::Error;
     details = GetDetailsForMusicVideo(*m_pDS, getDetails);
-    return !details.IsEmpty();
+    return details.IsEmpty() ? GetResult::NotFound : GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", strFilenameAndPath);
   }
-  return false;
+  return GetResult::Error;
 }
 
 bool CVideoDatabase::GetSetInfo(int idSet, CVideoInfoTag& details, CFileItem* item /* = nullptr */)
 {
+  return TryGetSetInfo(idSet, details, item) == GetResult::Ok;
+}
+
+CVideoDatabase::GetResult CVideoDatabase::TryGetSetInfo(int idSet,
+                                                        CVideoInfoTag& details,
+                                                        CFileItem* item /* = nullptr */)
+{
   try
   {
     if (idSet < 0)
-      return false;
+      return GetResult::NotFound;
 
     Filter filter;
     filter.where = PrepareSQL("`sets`.`idSet`=%d", idSet);
     CFileItemList items;
-    if (!GetSetsByWhere(VIDEO::DB_PATH::MOVIE_SETS, filter, items) ||
-        items.Size() != 1 ||
-        !items[0]->HasVideoInfoTag())
-      return false;
+    // GetSetsByWhere returns an empty list for no match, so false is a genuine failure
+    if (!GetSetsByWhere(VIDEO::DB_PATH::MOVIE_SETS, filter, items))
+      return GetResult::Error;
+
+    if (items.Size() == 0)
+      return GetResult::NotFound;
+
+    if (items.Size() != 1 || !items[0]->HasVideoInfoTag())
+      return GetResult::Error;
 
     details = *(items[0]->GetVideoInfoTag());
     if (item)
-      *item = *items[0];
-    return !details.IsEmpty();
+      *item = item->GetPath().empty() ? *items[0] : CFileItem{*items[0], item->GetPath()};
+    return details.IsEmpty() ? GetResult::NotFound : GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idSet);
   }
-  return false;
+  return GetResult::Error;
 }
 
 bool CVideoDatabase::GetFileInfo(const std::string& strFilenameAndPath, CVideoInfoTag& details, int idFile /* = -1 */)
 {
+  return TryGetFileInfo(strFilenameAndPath, details, idFile) == GetResult::Ok;
+}
+
+CVideoDatabase::GetResult CVideoDatabase::TryGetFileInfo(const std::string& strFilenameAndPath,
+                                                         CVideoInfoTag& details,
+                                                         int idFile /* = -1 */)
+{
   try
   {
+    if (m_pDB == nullptr || m_pDS == nullptr)
+      return GetResult::Error;
+
     if (idFile < 0)
       idFile = GetFileId(strFilenameAndPath);
     if (idFile < 0)
-      return false;
+      return GetResult::NotFound;
 
     std::string sql = PrepareSQL("SELECT * FROM files "
                                 "JOIN path ON path.idPath = files.idPath "
                                 "LEFT JOIN bookmark ON bookmark.idFile = files.idFile AND bookmark.type = %i "
                                 "WHERE files.idFile = %i", CBookmark::RESUME, idFile);
     if (!m_pDS->query(sql))
-      return false;
+      return GetResult::Error;
+
+    if (m_pDS->num_rows() == 0)
+    {
+      m_pDS->close();
+      return GetResult::NotFound;
+    }
 
     details.m_iFileId = m_pDS->fv("files.idFile").get_asInt();
     details.m_strPath = m_pDS->fv("path.strPath").get_asString();
@@ -2571,13 +2830,13 @@ bool CVideoDatabase::GetFileInfo(const std::string& strFilenameAndPath, CVideoIn
     // get streamdetails
     GetStreamDetails(details);
 
-    return !details.IsEmpty();
+    return details.IsEmpty() ? GetResult::NotFound : GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", strFilenameAndPath);
   }
-  return false;
+  return GetResult::Error;
 }
 
 template<typename T>
@@ -2709,6 +2968,9 @@ int CVideoDatabase::SetDetailsForMovie(CVideoInfoTag& details,
       return -1;
     }
 
+    if (details.HasContentGeometry())
+      SetContentGeometry(GetAndFillFileId(details), details.m_contentGeometry.Get());
+
     if (!SetArtForItem(idMovie, MEDIA::TYPE::MOVIE, artwork))
     {
       if (!inTransaction)
@@ -2732,7 +2994,7 @@ int CVideoDatabase::SetDetailsForMovie(CVideoInfoTag& details,
     else
       sql += PrepareSQL(", premiered = '%i'", details.GetYear());
     {
-      const std::string& lang{details.GetOriginalLanguage()};
+      const std::string& lang{details.GetOriginalLanguage().ToString()};
       if (lang.size() > 0)
         sql += PrepareSQL(", originalLanguage = '%s'", lang.c_str());
       else
@@ -2763,35 +3025,38 @@ int CVideoDatabase::UpdateDetailsForMovie(int idMovie,
   if (idMovie < 0)
     return idMovie;
 
+  const bool inTransaction{m_pDB->in_transaction()};
   try
   {
-    BeginTransaction();
+    if (!inTransaction)
+      BeginTransaction();
 
     // process the link table updates
-    if (updatedDetails.contains("genre"))
+    if (updatedDetails.contains(UPDATED_DETAIL::GENRE))
       UpdateLinksToItem(idMovie, MEDIA::TYPE::MOVIE, "genre", details.m_genre);
-    if (updatedDetails.contains("studio"))
+    if (updatedDetails.contains(UPDATED_DETAIL::STUDIO))
       UpdateLinksToItem(idMovie, MEDIA::TYPE::MOVIE, "studio", details.m_studio);
-    if (updatedDetails.contains("country"))
+    if (updatedDetails.contains(UPDATED_DETAIL::COUNTRY))
       UpdateLinksToItem(idMovie, MEDIA::TYPE::MOVIE, "country", details.m_country);
-    if (updatedDetails.contains("tag"))
+    if (updatedDetails.contains(UPDATED_DETAIL::TAG))
       UpdateLinksToItem(idMovie, MEDIA::TYPE::MOVIE, "tag", details.m_tags);
-    if (updatedDetails.contains("director"))
+    if (updatedDetails.contains(UPDATED_DETAIL::DIRECTOR))
       UpdateActorLinksToItem(idMovie, MEDIA::TYPE::MOVIE, "director", details.m_director);
-    if (updatedDetails.contains("writer"))
+    if (updatedDetails.contains(UPDATED_DETAIL::WRITER))
       UpdateActorLinksToItem(idMovie, MEDIA::TYPE::MOVIE, "writer", details.m_writingCredits);
-    if (updatedDetails.contains("art.altered"))
+    if (updatedDetails.contains(UPDATED_DETAIL::ART))
       SetArtForItem(idMovie, MEDIA::TYPE::MOVIE, artwork);
-    if (updatedDetails.contains("ratings"))
-      details.m_iIdRating = UpdateRatings(idMovie, MEDIA::TYPE::MOVIE, details.m_ratings, details.GetDefaultRating());
-    if (updatedDetails.contains("uniqueid"))
+    if (updatedDetails.contains(UPDATED_DETAIL::RATINGS))
+      details.m_iIdRating =
+          UpdateRatings(idMovie, MEDIA::TYPE::MOVIE, details.m_ratings, details.GetDefaultRating());
+    if (updatedDetails.contains(UPDATED_DETAIL::UNIQUE_ID))
       details.m_iIdUniqueID = UpdateUniqueIDs(idMovie, MEDIA::TYPE::MOVIE, details);
-    if (updatedDetails.contains("dateadded") && details.m_dateAdded.IsValid())
+    if (updatedDetails.contains(UPDATED_DETAIL::DATE_ADDED) && details.m_dateAdded.IsValid())
       UpdateFileDateAdded(details);
 
     // track if the set was updated
     int idSet = 0;
-    if (updatedDetails.contains("set"))
+    if (updatedDetails.contains(UPDATED_DETAIL::SET))
     { // set
       idSet = -1;
       if (details.m_set.HasTitle())
@@ -2800,7 +3065,7 @@ int CVideoDatabase::UpdateDetailsForMovie(int idMovie,
       }
     }
 
-    if (updatedDetails.contains("showlink"))
+    if (updatedDetails.contains(UPDATED_DETAIL::SHOW_LINK))
     {
       // remove existing links
       std::vector<int> tvShowIds;
@@ -2838,15 +3103,361 @@ int CVideoDatabase::UpdateDetailsForMovie(int idMovie,
     sql += PrepareSQL(" where idMovie=%i", idMovie);
     m_pDS->exec(sql);
 
-    CommitTransaction();
+    if (!inTransaction)
+      CommitTransaction();
     return idMovie;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idMovie);
   }
-  RollbackTransaction();
+  if (!inTransaction)
+    RollbackTransaction();
   return -1;
+}
+
+CVideoDatabase::EditResult CVideoDatabase::EditItem(
+    MEDIA::TYPE type,
+    int id,
+    CVideoInfoTag& details,
+    const KODI::ART::Artwork& artwork,
+    const std::set<std::string, std::less<>>& removedArtwork,
+    const std::set<std::string, std::less<>>& updatedDetails,
+    const PlayStateEdit& playState)
+{
+  if (!m_pDB || !m_pDS)
+    return EditResult::FAILED;
+
+  if (playState.lastPlayed && !playState.lastPlayed->IsValid() &&
+      !CanClearLastPlayed(type, id, playState.playCount))
+    return EditResult::REFUSED;
+
+  const int idShow{type == MEDIA::TYPE::EPISODE ? GetTvShowForEpisode(id) : details.m_iIdShow};
+  if ((type == MEDIA::TYPE::EPISODE || type == MEDIA::TYPE::SEASON) && idShow <= 0)
+    return EditResult::NOT_FOUND;
+
+  const bool announceUpdates{m_announceUpdates};
+  m_announceUpdates = false;
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+
+  bool stored{false};
+  switch (type)
+  {
+    case MEDIA::TYPE::MOVIE:
+      stored = UpdateDetailsForMovie(id, details, artwork, updatedDetails) > 0 &&
+               StorePlayStateEdit(details.m_strFileNameAndPath, playState);
+      break;
+    case MEDIA::TYPE::VIDEO_COLLECTION:
+      stored = SetDetailsForMovieSet(details, artwork, id) > 0;
+      break;
+    case MEDIA::TYPE::TV_SHOW:
+    {
+      KODI::ART::SeasonsArtwork seasonArt;
+      GetTvShowSeasonArt(id, seasonArt);
+      // Tags are removed by hand, as the update does not replace them
+      RemoveTagsFromItem(id, MEDIA::TYPE::TV_SHOW);
+      if (!UpdateDetailsForTvShow(id, details, artwork, seasonArt))
+        break;
+      // Each episode is an item of its own, which the show's announcement does not cover
+      m_announceUpdates = announceUpdates;
+      stored = StoreEpisodesPlayState(id, playState);
+      m_announceUpdates = false;
+      break;
+    }
+    case MEDIA::TYPE::SEASON:
+      stored = SetDetailsForSeason(details, artwork, idShow, id) > 0;
+      break;
+    case MEDIA::TYPE::EPISODE:
+      stored = SetDetailsForEpisode(details, artwork, idShow, id, updatedDetails) > 0 &&
+               StorePlayStateEdit(details.m_strFileNameAndPath, playState);
+      break;
+    case MEDIA::TYPE::MUSIC_VIDEO:
+      RemoveTagsFromItem(id, MEDIA::TYPE::MUSIC_VIDEO);
+      stored = SetDetailsForMusicVideo(details, artwork, id) > 0 &&
+               StorePlayStateEdit(details.m_strFileNameAndPath, playState);
+      break;
+    default:
+      break;
+  }
+  stored = stored && RemoveArtForItem(id, type, removedArtwork);
+  m_announceUpdates = announceUpdates;
+
+  if (!stored)
+  {
+    if (!inTransaction)
+      RollbackTransaction();
+    return EditResult::FAILED;
+  }
+  return inTransaction || CommitTransaction() ? EditResult::DONE : EditResult::FAILED;
+}
+
+CVideoDatabase::AddResult CVideoDatabase::AddItem(MEDIA::TYPE type,
+                                                  const std::string& path,
+                                                  CVideoInfoTag& details,
+                                                  const KODI::ART::Artwork& artwork,
+                                                  int idShow,
+                                                  const PlayStateEdit& playState,
+                                                  int& id)
+{
+  id = -1;
+  if (!m_pDB || !m_pDS)
+    return AddResult::FAILED;
+
+  const bool isShow{type == MEDIA::TYPE::TV_SHOW};
+  std::string itemPath{path};
+  if (isShow)
+    URIUtils::AddSlashAtEnd(itemPath);
+
+  int existing{-1};
+  switch (type)
+  {
+    case MEDIA::TYPE::MOVIE:
+      existing = GetMovieId(itemPath);
+      break;
+    case MEDIA::TYPE::TV_SHOW:
+      existing = GetTvShowId(itemPath);
+      break;
+    case MEDIA::TYPE::EPISODE:
+      existing = GetEpisodeId(itemPath);
+      break;
+    case MEDIA::TYPE::MUSIC_VIDEO:
+      existing = GetMusicVideoId(itemPath);
+      break;
+    default:
+      return AddResult::FAILED;
+  }
+  if (existing >= 0)
+    return AddResult::IN_LIBRARY;
+
+  if (type == MEDIA::TYPE::EPISODE)
+  {
+    CVideoInfoTag show;
+    switch (TryGetTvShowInfo("", show, idShow))
+    {
+      case GetResult::Ok:
+        break;
+      case GetResult::NotFound:
+        return AddResult::NO_SUCH_SHOW;
+      case GetResult::Error:
+        return AddResult::FAILED;
+    }
+  }
+
+  if (details.m_strTitle.empty())
+    details.m_strTitle = CUtil::GetTitleFromPath(itemPath, isShow);
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+
+  if (isShow)
+    details.m_strPath = itemPath;
+  else
+  {
+    details.m_strFileNameAndPath = itemPath;
+    details.m_strPath = URIUtils::GetDirectory(itemPath);
+    details.m_basePath = CFileItem(itemPath, false).GetBaseMoviePath(false);
+    details.m_parentPathID = AddPath(URIUtils::GetParentPath(details.m_basePath));
+  }
+
+  const bool announceUpdates{m_announceUpdates};
+  m_announceUpdates = false;
+  switch (type)
+  {
+    case MEDIA::TYPE::MOVIE:
+      id = SetDetailsForMovie(details, artwork);
+      break;
+    case MEDIA::TYPE::TV_SHOW:
+      id = SetDetailsForTvShow({itemPath}, details, artwork, {});
+      break;
+    case MEDIA::TYPE::EPISODE:
+      id = SetDetailsForEpisode(details, artwork, idShow);
+      break;
+    default:
+      id = SetDetailsForMusicVideo(details, artwork);
+      break;
+  }
+  const bool added{id > 0 && (isShow || StorePlayStateEdit(itemPath, playState))};
+  m_announceUpdates = announceUpdates;
+
+  if (!added || (!inTransaction && !CommitTransaction()))
+  {
+    if (!inTransaction)
+      RollbackTransaction();
+    id = -1;
+    return AddResult::FAILED;
+  }
+  return AddResult::ADDED;
+}
+
+CVideoDatabase::EditResult CVideoDatabase::EditFilePlayState(const std::string& file,
+                                                             const PlayStateEdit& playState,
+                                                             CVideoInfoTag& details)
+{
+  if (!m_pDB || !m_pDS)
+    return EditResult::FAILED;
+
+  if (playState.lastPlayed && !playState.lastPlayed->IsValid() &&
+      !CanClearLastPlayed(file, playState.playCount))
+    return EditResult::REFUSED;
+
+  // Added before the transaction, as adding a file can ask the file system its date
+  const int idFile{AddFile(file)};
+  if (idFile < 0)
+    return EditResult::FAILED;
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+  if (!StorePlayStateEdit(file, playState) || (!inTransaction && !CommitTransaction()))
+  {
+    if (!inTransaction)
+      RollbackTransaction();
+    return EditResult::FAILED;
+  }
+
+  switch (TryGetFileInfo("", details, idFile))
+  {
+    case GetResult::Ok:
+      return EditResult::DONE;
+    case GetResult::NotFound:
+      return EditResult::NOT_FOUND;
+    case GetResult::Error:
+      break;
+  }
+  return EditResult::FAILED;
+}
+
+void CVideoDatabase::SetSourceContent(const std::string& path,
+                                      const ADDON::ScraperPtr& scraper,
+                                      const KODI::VIDEO::SScanSettings& settings,
+                                      bool removeContent)
+{
+  KODI::VIDEO::SScanSettings stored;
+  GetScraperForPath(path, stored);
+  KODI::VIDEO::SScanSettings given{settings};
+  given.m_allExtAudio = stored.m_allExtAudio;
+
+  if (removeContent)
+    RemoveContentForPath(path);
+  SetScraperForPath(path, scraper, given);
+  CUtil::DeleteVideoDatabaseDirectoryCache();
+}
+
+bool CVideoDatabase::DescribePath(const std::string& path, CFileItem& item)
+{
+  if (path.empty())
+    return false;
+
+  // Only a library row describes the item; the files table knows anything ever played. A TV show
+  // is keyed on its folder, so it is only asked about for a folder.
+  CVideoInfoTag details;
+  if (GetMovieInfo(path, details) || GetEpisodeInfo(path, details) ||
+      GetMusicVideoInfo(path, details) ||
+      (item.IsFolder() && GetTvShowOfFolder(path, details, &item)))
+  {
+    item.SetFromVideoInfoTag(details);
+    item.SetDynPath(path);
+    return true;
+  }
+
+  CVideoInfoTag file;
+  if (!GetFileInfo(path, file))
+    return false;
+  AddFilePlayState(file, *item.GetVideoInfoTag());
+  return true;
+}
+
+std::optional<CVideoDatabase::PlayState> CVideoDatabase::EpisodePlayState(
+    const PlayStateEdit& showEdit, const CVideoInfoTag& episode)
+{
+  const int count{showEdit.playCount.value_or(episode.GetPlayCount())};
+  if (!showEdit.lastPlayed && count == episode.GetPlayCount())
+    return std::nullopt;
+
+  return PlayState{count, showEdit.lastPlayed.value_or(episode.m_lastPlayed)};
+}
+
+void CVideoDatabase::AddFilePlayState(const CVideoInfoTag& file, CVideoInfoTag& details)
+{
+  details.m_iFileId = file.m_iFileId;
+  details.SetPlayCount(std::max(details.GetPlayCount(), file.GetPlayCount()));
+  if (file.m_lastPlayed.IsValid() &&
+      (!details.m_lastPlayed.IsValid() || details.m_lastPlayed < file.m_lastPlayed))
+    details.m_lastPlayed = file.m_lastPlayed;
+  if (!details.m_dateAdded.IsValid())
+    details.m_dateAdded = file.m_dateAdded;
+  if (!details.GetResumePoint().IsSet())
+    details.SetResumePoint(file.GetResumePoint());
+  if (!details.m_streamDetails.HasItems())
+    details.m_streamDetails = file.m_streamDetails;
+}
+
+bool CVideoDatabase::StorePlayStateEdit(const std::string& file, const PlayStateEdit& edit)
+{
+  CVideoInfoTag stored;
+  GetFileInfo(file, stored);
+  stored.m_strFileNameAndPath = file;
+
+  const int playCount{edit.playCount.value_or(stored.GetPlayCount())};
+  const CDateTime lastPlayed{edit.lastPlayed.value_or(stored.m_lastPlayed)};
+  if ((playCount != stored.GetPlayCount() || lastPlayed != stored.m_lastPlayed) &&
+      !SetPlayCount(CFileItem(stored), playCount, lastPlayed).IsValid())
+    return false;
+
+  return !edit.resume || SetResumePoint(file, edit.resume->position, edit.resume->total);
+}
+
+bool CVideoDatabase::StoreEpisodesPlayState(int idShow, const PlayStateEdit& showEdit)
+{
+  if (!showEdit.playCount && !showEdit.lastPlayed)
+    return true;
+
+  // A show has no file of its own; its play count is its episodes'
+  CVideoDbUrl videoUrl;
+  if (!videoUrl.FromString(StringUtils::Format("{}{}/-1/", VIDEO::DB_PATH::TVSHOW_TITLES, idShow)))
+    return false;
+  videoUrl.AddOption("tvshowid", idShow);
+
+  CFileItemList episodes;
+  if (!GetEpisodesByWhere(videoUrl.ToString(), Filter(), episodes))
+    return false;
+
+  for (const auto& episode : episodes)
+  {
+    if (!episode->HasVideoInfoTag())
+      continue;
+
+    if (const std::optional<PlayState> state{
+            EpisodePlayState(showEdit, *episode->GetVideoInfoTag())};
+        state && !SetPlayCount(*episode, state->playCount, state->lastPlayed).IsValid())
+      return false;
+  }
+  return true;
+}
+
+bool CVideoDatabase::GetTvShowOfFolder(const std::string& path,
+                                       CVideoInfoTag& details,
+                                       CFileItem* item)
+{
+  const int idShow{GetTvShowId(path)};
+  if (idShow < 0)
+    return false;
+
+  std::vector<std::string> folders;
+  if (!GetPathsLinkedToTvShow(idShow, folders) ||
+      std::ranges::none_of(folders, [&path](const std::string& folder)
+                           { return URIUtils::PathEquals(folder, path, true); }))
+    return false;
+
+  if (!GetTvShowInfo(path, details, idShow, item))
+    return false;
+
+  // A show's details carry only the first of its folders
+  details.m_strPath = path;
+  return true;
 }
 
 int CVideoDatabase::SetDetailsForMovieSet(const CVideoInfoTag& details,
@@ -2966,7 +3577,9 @@ int CVideoDatabase::SetDetailsForTvShow(const std::vector<std::string>& paths,
   for (const auto& path : paths)
     AddPathToTvShow(idTvShow, path, details.m_dateAdded);
 
-  UpdateDetailsForTvShow(idTvShow, details, artwork, seasonArt);
+  // In a caller's transaction, which rolls back a show whose details couldn't be written
+  if (!UpdateDetailsForTvShow(idTvShow, details, artwork, seasonArt))
+    return -1;
 
   return idTvShow;
 }
@@ -3019,7 +3632,7 @@ bool CVideoDatabase::UpdateDetailsForTvShow(int idTvShow,
 
     // get any existing details for the named season
     CVideoInfoTag season;
-    if (!GetSeasonInfo(seasonId, season, false) ||
+    if (!GetSeasonInfo(seasonId, season, nullptr, false) ||
         (season.m_strSortTitle == seasonDetails.m_name && season.m_strPlot == seasonDetails.m_plot))
       continue;
 
@@ -3063,7 +3676,7 @@ bool CVideoDatabase::UpdateDetailsForTvShow(int idTvShow,
   else
     sql += ", duration = NULL";
   {
-    const std::string& lang{details.GetOriginalLanguage()};
+    const std::string& lang{details.GetOriginalLanguage().ToString()};
     if (lang.size() > 0)
       sql += PrepareSQL(", originalLanguage = '%s'", lang.c_str());
     else
@@ -3180,6 +3793,16 @@ int CVideoDatabase::SetFileForMedia(const std::string& fileAndPath,
   }
 }
 
+void CVideoDatabase::MoveFileRows(const char* table, int oldIdFile, int newIdFile)
+{
+  // A new file with rows keeps them, eg. the settings just stored for a played disc playlist.
+  // The old file's go with it in DeleteFile(). MySQL reads the table being updated only through a
+  // derived table (error 1093), which DISTINCT keeps it from merging back into the UPDATE
+  m_pDS->exec(PrepareSQL("UPDATE %s SET idFile=%i WHERE idFile=%i AND NOT EXISTS (SELECT 1 FROM "
+                         "(SELECT DISTINCT idFile FROM %s WHERE idFile=%i) AS newFile)",
+                         table, newIdFile, oldIdFile, table, newIdFile));
+}
+
 int CVideoDatabase::SetFileForEpisode(const std::string& fileAndPath,
                                       int idEpisode,
                                       int oldIdFile,
@@ -3197,7 +3820,7 @@ int CVideoDatabase::SetFileForEpisode(const std::string& fileAndPath,
   {
     m_pDS->exec(
         PrepareSQL("UPDATE episode SET idFile=%i WHERE idEpisode=%i", newIdFile, idEpisode));
-    m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
+    MoveFileRows("settings", oldIdFile, newIdFile);
     return DeleteFile(oldIdFile) ? newIdFile : -1;
   }
   catch (...)
@@ -3247,12 +3870,8 @@ int CVideoDatabase::SetFileForMovie(const std::string& fileAndPath,
     m_pDS->exec(
         PrepareSQL("UPDATE art SET media_id=%i WHERE media_id=%i AND media_type='videoversion'",
                    newIdFile, oldIdFile));
-    m_pDS->exec(
-        PrepareSQL("UPDATE streamdetails SET idFile=%i WHERE idFile=%i AND NOT EXISTS (SELECT 1 "
-                   "FROM streamdetails WHERE idFile=%i)",
-                   newIdFile, oldIdFile, newIdFile));
-    m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
-
+    MoveFileRows("streamdetails", oldIdFile, newIdFile);
+    MoveFileRows("settings", oldIdFile, newIdFile);
     return DeleteFile(oldIdFile) ? newIdFile : -1;
   }
   catch (...)
@@ -3275,11 +3894,8 @@ int CVideoDatabase::SetFileForUnknown(const std::string& fileAndPath, int oldIdF
 
   try
   {
-    m_pDS->exec(
-        PrepareSQL("UPDATE streamdetails SET idFile=%i WHERE idFile=%i AND NOT EXISTS (SELECT 1 "
-                   "FROM streamdetails WHERE idFile=%i)",
-                   newIdFile, oldIdFile, newIdFile));
-    m_pDS->exec(PrepareSQL("UPDATE settings SET idFile=%i WHERE idFile=%i", newIdFile, oldIdFile));
+    MoveFileRows("streamdetails", oldIdFile, newIdFile);
+    MoveFileRows("settings", oldIdFile, newIdFile);
 
     return DeleteFile(oldIdFile) ? newIdFile : -1;
   }
@@ -3342,7 +3958,8 @@ bool CVideoDatabase::DeleteFile(int idFile)
 int CVideoDatabase::SetDetailsForEpisode(CVideoInfoTag& details,
                                          const KODI::ART::Artwork& artwork,
                                          int idShow,
-                                         int idEpisode /* = -1 */)
+                                         int idEpisode /* = -1 */,
+                                         const std::set<std::string, std::less<>>& updatedDetails)
 {
   const auto filePath = details.GetPath();
   const bool inTransaction{m_pDB->in_transaction()};
@@ -3383,8 +4000,11 @@ int CVideoDatabase::SetDetailsForEpisode(CVideoInfoTag& details,
     details.m_iIdRating =
         AddRatings(idEpisode, MEDIA::TYPE::EPISODE, details.m_ratings, details.GetDefaultRating());
 
-    // add unique ids
-    details.m_iIdUniqueID = AddUniqueIDs(idEpisode, MEDIA::TYPE::EPISODE, details);
+    // add unique ids; other callers may hold a tag loaded with only the default one
+    if (updatedDetails.contains(UPDATED_DETAIL::UNIQUE_ID))
+      details.m_iIdUniqueID = UpdateUniqueIDs(idEpisode, MEDIA::TYPE::EPISODE, details);
+    else
+      details.m_iIdUniqueID = AddUniqueIDs(idEpisode, MEDIA::TYPE::EPISODE, details);
 
     if (details.HasStreamDetails() &&
         !SetStreamDetailsForFileId(details.m_streamDetails, GetAndFillFileId(details)))
@@ -3393,6 +4013,9 @@ int CVideoDatabase::SetDetailsForEpisode(CVideoInfoTag& details,
         RollbackTransaction();
       return -1;
     }
+
+    if (details.HasContentGeometry())
+      SetContentGeometry(GetAndFillFileId(details), details.m_contentGeometry.Get());
 
     // ensure we have this season already added
     int idSeason = AddSeason(idShow, details.m_iSeason);
@@ -3504,6 +4127,9 @@ int CVideoDatabase::SetDetailsForMusicVideo(CVideoInfoTag& details,
       return -1;
     }
 
+    if (details.HasContentGeometry())
+      SetContentGeometry(GetAndFillFileId(details), details.m_contentGeometry.Get());
+
     if (!SetArtForItem(idMVideo, MEDIA::TYPE::MUSIC_VIDEO, artwork))
     {
       if (!inTransaction)
@@ -3569,7 +4195,7 @@ bool CVideoDatabase::SetStreamDetailsForFileId(const CStreamDetails& details, in
           idFile, static_cast<int>(CStreamDetail::VIDEO), details.GetVideoCodec(i).c_str(),
           static_cast<double>(details.GetVideoAspect(i)), details.GetVideoWidth(i),
           details.GetVideoHeight(i), details.GetVideoDuration(i), details.GetStereoMode(i).c_str(),
-          details.GetVideoLanguage(i).c_str(), details.GetVideoHdrType(i).c_str(),
+          details.GetVideoLanguage(i).ToString().c_str(), details.GetVideoHdrType(i).c_str(),
           details.GetVideoHdrDetail(i).c_str(),
           static_cast<int>(details.GetSource(CStreamDetail::VIDEO, i)),
           details.GetVersion(CStreamDetail::VIDEO, i)));
@@ -3582,7 +4208,7 @@ bool CVideoDatabase::SetStreamDetailsForFileId(const CStreamDetails& details, in
           "strAudioLanguage, iSource, iVersion, iFlags) "
           "VALUES (%i,%i,'%s',%i,'%s',%i, %i, %i)",
           idFile, static_cast<int>(CStreamDetail::AUDIO), details.GetAudioCodec(i).c_str(),
-          details.GetAudioChannels(i), details.GetAudioLanguage(i).c_str(),
+          details.GetAudioChannels(i), details.GetAudioLanguage(i).ToString().c_str(),
           static_cast<int>(details.GetSource(CStreamDetail::AUDIO, i)),
           details.GetVersion(CStreamDetail::AUDIO, i), static_cast<int>(details.GetAudioFlags(i))));
     }
@@ -3593,7 +4219,7 @@ bool CVideoDatabase::SetStreamDetailsForFileId(const CStreamDetails& details, in
                              "iFlags) "
                              "VALUES (%i,%i,'%s',%i, %i, %i)",
                              idFile, static_cast<int>(CStreamDetail::SUBTITLE),
-                             details.GetSubtitleLanguage(i).c_str(),
+                             details.GetSubtitleLanguage(i).ToString().c_str(),
                              static_cast<int>(details.GetSource(CStreamDetail::SUBTITLE, i)),
                              details.GetVersion(CStreamDetail::SUBTITLE, i),
                              static_cast<int>(details.GetSubtitleFlags(i))));
@@ -3623,10 +4249,9 @@ bool CVideoDatabase::SetStreamDetailsForFileId(const CStreamDetails& details, in
   return false;
 }
 
-std::vector<CVideoDatabase::PlaylistInfo> CVideoDatabase::GetPlaylistsByPath(
-    const std::string& path)
+std::vector<DiscPlaylist> CVideoDatabase::GetPlaylistsByPath(const std::string& path)
 {
-  std::vector<PlaylistInfo> playlists{};
+  std::vector<DiscPlaylist> playlists{};
 
   try
   {
@@ -3671,7 +4296,7 @@ std::vector<CVideoDatabase::PlaylistInfo> CVideoDatabase::GetPlaylistsByPath(
             const std::string title{StringUtils::Format("S{:02}E{:02}",
                                                         m_pDS->fv("episodeSeason").get_asInt(),
                                                         m_pDS->fv("episodeNumber").get_asInt())};
-            playlists.emplace_back(PlaylistInfo{.playlist = std::stoi(filename),
+            playlists.emplace_back(DiscPlaylist{.playlist = std::stoi(filename),
                                                 .idFile = m_pDS->fv(idFileIndex).get_asInt(),
                                                 .mediaType = VideoDbContentType::EPISODES,
                                                 .idMedia = idEpisode,
@@ -3680,7 +4305,7 @@ std::vector<CVideoDatabase::PlaylistInfo> CVideoDatabase::GetPlaylistsByPath(
           }
           else if (idMovie > 0)
           {
-            playlists.emplace_back(PlaylistInfo{
+            playlists.emplace_back(DiscPlaylist{
                 .playlist = std::stoi(filename),
                 .idFile = m_pDS->fv(idFileIndex).get_asInt(),
                 .mediaType = VideoDbContentType::MOVIES,
@@ -3787,7 +4412,6 @@ void CVideoDatabase::GetBookMarksForFile(const std::string& strFilenameAndPath, 
       }
       m_pDS->next();
     }
-    //sort(bookmarks.begin(), bookmarks.end(), SortBookmarks);
     m_pDS->close();
   }
   catch (...)
@@ -3808,37 +4432,34 @@ bool CVideoDatabase::GetResumeBookMark(const std::string& strFilenameAndPath, CB
   return false;
 }
 
+bool CVideoDatabase::SetResumePoint(const std::string& file, double position, double total)
+{
+  if (position <= 0.0)
+    return ClearBookMarksOfFile(file, CBookmark::RESUME);
+
+  CBookmark resumePoint;
+  GetResumeBookMark(file, resumePoint);
+  if (total > 0.0)
+    resumePoint.totalTimeInSeconds = total;
+  else if (CStreamDetails details;
+           resumePoint.totalTimeInSeconds <= 0.0 && GetStreamDetails(file, details))
+    resumePoint.totalTimeInSeconds = details.GetVideoDuration();
+  resumePoint.timeInSeconds = position;
+  return AddBookMarkToFile(file, resumePoint, CBookmark::RESUME);
+}
+
 void CVideoDatabase::DeleteResumeBookMark(const CFileItem& item)
 {
-  if (!m_pDB || !m_pDS)
+  // The items of a folder come without a video info tag
+  const CVideoInfoTag* tag{item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr};
+  const std::string file{tag && !tag->GetPath().empty() ? tag->GetPath() : item.GetPath()};
+  if (!ClearBookMarksOfFile(file, CBookmark::RESUME, tag && tag->GetResumePoint().IsPartWay()))
     return;
 
-  int fileID = item.GetVideoInfoTag()->m_iFileId;
-  if (fileID < 0)
-  {
-    fileID = GetFileId(item.GetPath());
-    if (fileID < 0)
-      return;
-  }
-
-  try
-  {
-    std::string sql = PrepareSQL("delete from bookmark where idFile=%i and type=%i", fileID, CBookmark::RESUME);
-    m_pDS->exec(sql);
-
-    const MEDIA::TYPE content =
-        DatabaseUtils::MediaTypeFromVideoContentType(item.GetVideoContentType());
-
-    if (content != MEDIA::TYPE::NONE)
-    {
-      AnnounceUpdate(content, item.GetVideoInfoTag()->m_iDbId);
-    }
-
-  }
-  catch(...)
-  {
-    CLog::LogF(LOGERROR, "({}) failed", item.GetVideoInfoTag()->m_strFileNameAndPath);
-  }
+  const MEDIA::TYPE content =
+      DatabaseUtils::MediaTypeFromVideoContentType(item.GetVideoContentType());
+  if (tag && content != MEDIA::TYPE::NONE && m_announceUpdates)
+    AnnounceUpdate(content, tag->m_iDbId);
 }
 
 void CVideoDatabase::GetEpisodesByBlurayPath(const std::string& path,
@@ -4013,8 +4634,14 @@ bool CVideoDatabase::GetEpisodeMap(int idShow,
 {
   try
   {
+    // One row for each episode: a file can have several video streams, as a Dolby Vision stream
+    // with HDR10+ is stored as two. The duration is the shortest of those that have one, as an nfo
+    // can leave a stream without.
     const std::string sql{PrepareSQL(
-        "select episode_view.*, streamdetails.iVideoDuration as duration, "
+        "select episode_view.*, "
+        "(select min(streamdetails.iVideoDuration) from streamdetails "
+        "where streamdetails.idFile = episode_view.idFile "
+        "and streamdetails.iStreamType = %i and streamdetails.iVideoDuration > 0) as duration, "
         "epBookmark.timeInSeconds as epBookmarkTime, "
         "epBookmark.totalTimeInSeconds as epBookmarkTotalTime, "
         "epBookmark.thumbNailImage as epBookmarkThumb, "
@@ -4022,8 +4649,6 @@ bool CVideoDatabase::GetEpisodeMap(int idShow,
         "epBookmark.playerState as epBookmarkState, "
         "epBookmark.type as epBookmarkType "
         "from episode_view "
-        "left join streamdetails on episode_view.idFile = streamdetails.idFile "
-        "and streamdetails.iStreamType = %i "
         "left join bookmark as epBookmark on epBookmark.idBookmark = episode_view.c%02d "
         "where episode_view.idShow = %i "
         "order by cast(episode_view.c%02d as integer), cast(episode_view.c%02d as integer)",
@@ -4041,7 +4666,7 @@ bool CVideoDatabase::GetEpisodeMap(int idShow,
                                                        pDS.fv("strFileName").get_asString())};
       const std::string baseFile{URIUtils::IsBlurayPath(file) ? URIUtils::GetDiscFile(file) : file};
       // Different scrapers put duration in different places
-      // @todo: this has been fixed in latest tmdb scraper and this (+SQL) can be simplified after PR #27769 is merged
+      //! @todo simplify this (and its SQL) once scrapers agree where the duration is stored
       const unsigned int streamDetailsDuration{pDS.fv("duration").get_asUInt()};
       const unsigned int episodeViewDuration{
           pDS.fv(StringUtils::Format("c{:02}", VIDEODB_ID_EPISODE_RUNTIME).c_str()).get_asUInt()};
@@ -4145,6 +4770,8 @@ bool CVideoDatabase::AddBookMarkToFile(const std::string& strFilenameAndPath,
     CLog::LogF(LOGERROR, "({}) failed", strFilenameAndPath);
     return false;
   }
+  if (type == CBookmark::RESUME && m_announceFileChanges)
+    AnnounceResumePointChanged(strFilenameAndPath, bookmark);
   return true;
 }
 
@@ -4173,6 +4800,8 @@ void CVideoDatabase::ClearBookMarkOfFile(const std::string& strFilenameAndPath,
       int idBookmark = m_pDS->get_field_value("idBookmark").get_asInt();
       strSQL=PrepareSQL("delete from bookmark where idBookmark=%i",idBookmark);
       m_pDS->exec(strSQL);
+      if (type == CBookmark::RESUME && m_announceFileChanges)
+        AnnounceResumePointChanged(strFilenameAndPath, {});
       if (type == CBookmark::EPISODE)
       {
         strSQL=PrepareSQL("update episode set c%02d=-1 where idFile=%i and c%02d=%i", VIDEODB_ID_EPISODE_BOOKMARK, idFile, VIDEODB_ID_EPISODE_BOOKMARK, idBookmark);
@@ -4190,13 +4819,19 @@ void CVideoDatabase::ClearBookMarkOfFile(const std::string& strFilenameAndPath,
 
 //********************************************************************************************************************************
 bool CVideoDatabase::ClearBookMarksOfFile(const std::string& strFilenameAndPath,
-                                          CBookmark::EType type /*= CBookmark::STANDARD*/)
+                                          CBookmark::EType type /*= CBookmark::STANDARD*/,
+                                          bool shownResumePoint /* = false */)
 {
-  int idFile = GetFileId(strFilenameAndPath);
-  if (idFile < 0)
+  const int idFile{GetFileId(strFilenameAndPath)};
+  CBookmark resumePoint;
+  const bool held{type == CBookmark::RESUME && idFile >= 0 &&
+                  GetResumeBookMark(strFilenameAndPath, resumePoint)};
+  if (idFile >= 0 && !ClearBookMarksOfFile(idFile, type))
     return false;
 
-  return ClearBookMarksOfFile(idFile, type);
+  if (type == CBookmark::RESUME && (held || shownResumePoint) && m_announceFileChanges)
+    AnnounceResumePointChanged(strFilenameAndPath, {});
+  return idFile >= 0;
 }
 
 bool CVideoDatabase::ClearBookMarksOfFile(int idFile,
@@ -4227,6 +4862,28 @@ bool CVideoDatabase::ClearBookMarksOfFile(int idFile,
     return false;
   }
   return true;
+}
+
+bool CVideoDatabase::ClearAllBookMarksOfFile(const std::string& strFilenameAndPath)
+{
+  if (!m_pDB)
+    return false;
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+
+  // The resume point goes last, as clearing it is announced
+  for (const CBookmark::EType type : {CBookmark::STANDARD, CBookmark::EPISODE, CBookmark::RESUME})
+  {
+    if (!ClearBookMarksOfFile(strFilenameAndPath, type))
+    {
+      if (!inTransaction)
+        RollbackTransaction();
+      return false;
+    }
+  }
+  return inTransaction || CommitTransaction();
 }
 
 bool CVideoDatabase::GetBookMarkForEpisode(const CVideoInfoTag& tag, CBookmark& bookmark) const
@@ -4346,7 +5003,7 @@ bool CVideoDatabase::DeleteMovie(int idMovie,
       // The default version of the movie was removed by a delete trigger.
       // Clean up the other assets attached to the movie, if any.
 
-      // need local dataset due to nested DeleteVideoAsset query
+      // need local dataset due to nested UnlinkVideoAsset query
       const std::unique_ptr<Dataset> pDS{m_pDB->CreateDataset()};
 
       pDS->query(PrepareSQL("SELECT idFile FROM videoversion WHERE idMedia=%i AND media_type='%s'",
@@ -4354,7 +5011,7 @@ bool CVideoDatabase::DeleteMovie(int idMovie,
 
       while (!pDS->eof())
       {
-        if (!DeleteVideoAsset(pDS->fv(0).get_asInt()))
+        if (!UnlinkVideoAsset(pDS->fv(0).get_asInt()))
         {
           if (!inTransaction)
             RollbackTransaction();
@@ -4534,14 +5191,17 @@ void CVideoDatabase::DeleteMusicVideo(int idMVideo, bool bKeepId /* = false */)
   if (idMVideo < 0)
     return;
 
+  if (nullptr == m_pDB)
+    return;
+  if (nullptr == m_pDS)
+    return;
+
+  const bool inTransaction{m_pDB->in_transaction()};
+
   try
   {
-    if (nullptr == m_pDB)
-      return;
-    if (nullptr == m_pDS)
-      return;
-
-    BeginTransaction();
+    if (!inTransaction)
+      BeginTransaction();
 
     int idFile = GetDbId(PrepareSQL("SELECT idFile FROM musicvideo WHERE idMVideo=%i", idMVideo));
     DeleteStreamDetails(idFile);
@@ -4562,13 +5222,14 @@ void CVideoDatabase::DeleteMusicVideo(int idMVideo, bool bKeepId /* = false */)
     if (!bKeepId)
       AnnounceRemove(MEDIA::TYPE::MUSIC_VIDEO, idMVideo);
 
-    CommitTransaction();
-
+    if (!inTransaction)
+      CommitTransaction();
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "failed");
-    RollbackTransaction();
+    if (!inTransaction)
+      RollbackTransaction();
   }
 }
 
@@ -4607,6 +5268,30 @@ void CVideoDatabase::DeleteSet(int idSet)
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idSet);
+  }
+}
+
+bool CVideoDatabase::DeleteItem(VideoDbContentType type, int id)
+{
+  switch (type)
+  {
+    using enum VideoDbContentType;
+    case MOVIES:
+      return DeleteMovie(id);
+    case MOVIE_SETS:
+      DeleteSet(id);
+      return true;
+    case TVSHOWS:
+      DeleteTvShow(id);
+      return true;
+    case EPISODES:
+      DeleteEpisode(id);
+      return true;
+    case MUSICVIDEOS:
+      DeleteMusicVideo(id);
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -4692,7 +5377,7 @@ void CVideoDatabase::GetSameVideoItems(const CFileItem& item,
     // note: old records may have the type 'unknown'
     // note 2: for type 'tmdb' the same value may be used for a movie and a tv episode, only
     // distinguished by media_type.
-    // @todo make the (value,type) pairs truly unique
+    //! @todo make the (value,type) pairs truly unique
     std::unordered_set<int> itemIds;
     std::string sql;
     if (matchingMask & UniqueId)
@@ -4715,7 +5400,8 @@ void CVideoDatabase::GetSameVideoItems(const CFileItem& item,
         for (const auto& [type, value] : tag->GetUniqueIDs())
         {
           // A nondefault 'unknown' id does not identify the kind of id
-          if (!value.empty() && (type != "unknown" || type == tag->GetDefaultUniqueID()))
+          if (!value.empty() &&
+              (type != VIDEO::UNIQUE_ID::UNKNOWN || type == tag->GetDefaultUniqueID()))
             conditions.emplace_back(
                 PrepareSQL("(value = '%s' AND type = '%s')", value.c_str(), type.c_str()));
         }
@@ -4906,30 +5592,39 @@ void CVideoDatabase::GetDetailsFromDB(const dbiplus::sql_record* const record,
   }
 }
 
+CVideoDatabase::GetResult CVideoDatabase::TryGetDetailsByTypeAndId(
+    MEDIA::TYPE type,
+    int id,
+    CVideoInfoTag& details,
+    CFileItem* item /* = nullptr */,
+    int getDetails /* = VideoDbDetailsAll */,
+    int idVersion /* = -1 */,
+    int idFile /* = -1 */)
+{
+  switch (type)
+  {
+    case MEDIA::TYPE::MOVIE:
+      return TryGetMovieInfo("", details, id, idVersion, idFile, getDetails);
+    case MEDIA::TYPE::VIDEO_COLLECTION:
+      return TryGetSetInfo(id, details, item);
+    case MEDIA::TYPE::TV_SHOW:
+      return TryGetTvShowInfo("", details, id, item, getDetails);
+    case MEDIA::TYPE::SEASON:
+      return TryGetSeasonInfo(id, details, item);
+    case MEDIA::TYPE::EPISODE:
+      return TryGetEpisodeInfo("", details, id, getDetails);
+    case MEDIA::TYPE::MUSIC_VIDEO:
+      return TryGetMusicVideoInfo("", details, id, getDetails);
+    default:
+      return GetResult::NotFound;
+  }
+}
+
 bool CVideoDatabase::GetDetailsByTypeAndId(CFileItem& item, VideoDbContentType type, int id)
 {
   CVideoInfoTag details;
-  details.Reset();
-
-  switch (type)
-  {
-    case VideoDbContentType::MOVIES:
-      GetMovieInfo("", details, id);
-      break;
-    case VideoDbContentType::TVSHOWS:
-      GetTvShowInfo("", details, id, &item);
-      break;
-    case VideoDbContentType::EPISODES:
-      GetEpisodeInfo("", details, id);
-      break;
-    case VideoDbContentType::MUSICVIDEOS:
-      GetMusicVideoInfo("", details, id);
-      break;
-    default:
-      return false;
-  }
-
-  if (details.m_iDbId < 0)
+  if (TryGetDetailsByTypeAndId(DatabaseUtils::MediaTypeFromVideoContentType(type), id, details,
+                               &item) != GetResult::Ok)
     return false;
 
   item.SetFromVideoInfoTag(details);
@@ -4943,6 +5638,36 @@ CVideoInfoTag CVideoDatabase::GetDetailsByTypeAndId(VideoDbContentType type, int
     return CVideoInfoTag(*item.GetVideoInfoTag());
 
   return {};
+}
+
+bool CVideoDatabase::GetDetailsOfItem(const CVideoInfoTag& item,
+                                      CVideoInfoTag& details,
+                                      int getDetails /* = VideoDbDetailsAll */)
+{
+  return TryGetDetailsByTypeAndId(item.GetMediaType(), item.m_iDbId, details, nullptr, getDetails,
+                                  item.GetAssetInfo().GetId(), item.m_iFileId) == GetResult::Ok;
+}
+
+bool CVideoDatabase::SetItemTitle(const CVideoInfoTag& item, const std::string& title)
+{
+  if (item.GetMediaType() != MEDIA::TYPE::SEASON)
+  {
+    const VideoDbContentType type{
+        DatabaseUtils::VideoContentTypeFromMediaType(item.GetMediaType())};
+    if (type == VideoDbContentType::UNKNOWN)
+      return false;
+    UpdateMovieTitle(item.m_iDbId, title, type);
+    return true;
+  }
+
+  if (title.empty())
+    return true;
+  if (!ExecuteQuery(PrepareSQL("UPDATE seasons SET name = '%s' WHERE idSeason = %i", title.c_str(),
+                               item.m_iDbId)))
+    return false;
+  if (m_announceUpdates)
+    AnnounceUpdate(MEDIA::TYPE::SEASON, item.m_iDbId);
+  return true;
 }
 
 bool CVideoDatabase::GetStreamDetails(const std::string& filenameAndPath, CStreamDetails& details)
@@ -4988,7 +5713,7 @@ bool CVideoDatabase::AddStreamDetailFromRow(Dataset& ds, CStreamDetails& details
       p->m_iHeight = ds.fv(5).get_asInt();
       p->m_iDuration = ds.fv(10).get_asInt();
       p->m_strStereoMode = ds.fv(11).get_asString();
-      p->m_strLanguage = ds.fv(12).get_asString();
+      p->m_language = KODI::LANGUAGE::CLanguageTag::Parse(ds.fv(12).get_asString());
       p->m_strHdrType = ds.fv(13).get_asString();
       p->m_strHdrDetail = ds.fv(14).get_asString();
       p->m_source = static_cast<CStreamDetail::Source>(ds.fv(15).get_asInt());
@@ -5004,7 +5729,7 @@ bool CVideoDatabase::AddStreamDetailFromRow(Dataset& ds, CStreamDetails& details
         p->m_iChannels = -1;
       else
         p->m_iChannels = ds.fv(7).get_asInt();
-      p->m_strLanguage = ds.fv(8).get_asString();
+      p->m_language = KODI::LANGUAGE::CLanguageTag::Parse(ds.fv(8).get_asString());
       p->m_source = static_cast<CStreamDetail::Source>(ds.fv(15).get_asInt());
       p->m_version = ds.fv(16).get_asInt();
       if (!ds.fv(17).get_isNull())
@@ -5015,7 +5740,7 @@ bool CVideoDatabase::AddStreamDetailFromRow(Dataset& ds, CStreamDetails& details
     case CStreamDetail::SUBTITLE:
     {
       auto* p = new CStreamDetailSubtitle();
-      p->m_strLanguage = ds.fv(9).get_asString();
+      p->m_language = KODI::LANGUAGE::CLanguageTag::Parse(ds.fv(9).get_asString());
       p->m_source = static_cast<CStreamDetail::Source>(ds.fv(15).get_asInt());
       p->m_version = ds.fv(16).get_asInt();
       if (!ds.fv(17).get_isNull())
@@ -5063,6 +5788,10 @@ bool CVideoDatabase::GetStreamDetails(CVideoInfoTag& tag)
 
   if (const int duration{tag.m_streamDetails.GetVideoDuration()}; duration > 0)
     tag.SetDuration(duration);
+
+  // Unverified: the identity check needs the file stat'ing.
+  if (auto stored{GetStoredContentGeometry(fileId)})
+    tag.m_contentGeometry.Set(std::move(*stored));
 
   return retVal;
 }
@@ -5244,8 +5973,7 @@ CVideoInfoTag CVideoDatabase::GetDetailsForMovie(const dbiplus::sql_record* cons
     details.SetYear(record->at(VIDEODB_DETAILS_MOVIE_PREMIERED).get_asInt());
   else
     details.SetPremieredFromDBDate(premieredString);
-  details.SetOriginalLanguage(record->at(VIDEODB_DETAILS_MOVIE_ORIGINAL_LANGUAGE).get_asString(),
-                              CVideoInfoTag::LanguageTagSource::SOURCE_INTERNAL);
+  details.SetOriginalLanguage(record->at(VIDEODB_DETAILS_MOVIE_ORIGINAL_LANGUAGE).get_asString());
 
   if (getDetails)
   {
@@ -5345,12 +6073,9 @@ CVideoInfoTag CVideoDatabase::GetDetailsForTvShow(const dbiplus::sql_record* con
                     record->at(VIDEODB_DETAILS_TVSHOW_RATING_TYPE).get_asString(), true);
   details.SetUniqueID(record->at(VIDEODB_DETAILS_TVSHOW_UNIQUEID_VALUE).get_asString(), record->at(VIDEODB_DETAILS_TVSHOW_UNIQUEID_TYPE).get_asString(), true);
   details.SetDuration(record->at(VIDEODB_DETAILS_TVSHOW_DURATION).get_asInt());
-  details.SetOriginalLanguage(record->at(VIDEODB_DETAILS_TVSHOW_ORIGINAL_LANGUAGE).get_asString(),
-                              CVideoInfoTag::LanguageTagSource::SOURCE_INTERNAL);
+  details.SetOriginalLanguage(record->at(VIDEODB_DETAILS_TVSHOW_ORIGINAL_LANGUAGE).get_asString());
   details.SetTagLine(record->at(VIDEODB_DETAILS_TVSHOW_TAGLINE).get_asString());
 
-  //! @todo videotag member + guiinfo int needed?
-  //! -- Currently not needed; having it available as item prop seems sufficient for skinning
   const int inProgressEpisodes = record->at(VIDEODB_DETAILS_TVSHOW_NUM_INPROGRESS).get_asInt();
 
   if (getDetails)
@@ -5437,8 +6162,7 @@ CVideoInfoTag CVideoDatabase::GetDetailsForEpisode(const dbiplus::sql_record* co
   details.m_studio = StringUtils::Split(record->at(VIDEODB_DETAILS_EPISODE_TVSHOW_STUDIO).get_asString(), CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator);
   details.SetPremieredFromDBDate(record->at(VIDEODB_DETAILS_EPISODE_TVSHOW_AIRED).get_asString());
   details.SetOriginalLanguage(
-      record->at(VIDEODB_DETAILS_EPISODE_TVSHOW_ORIGINAL_LANGUAGE).get_asString(),
-      CVideoInfoTag::LanguageTagSource::SOURCE_INTERNAL);
+      record->at(VIDEODB_DETAILS_EPISODE_TVSHOW_ORIGINAL_LANGUAGE).get_asString());
 
   details.SetResumePoint(record->at(VIDEODB_DETAILS_EPISODE_RESUME_TIME).get_asInt(),
                          record->at(VIDEODB_DETAILS_EPISODE_TOTAL_TIME).get_asInt(),
@@ -5524,7 +6248,7 @@ CVideoInfoTag CVideoDatabase::GetDetailsForMusicVideo(const dbiplus::sql_record*
     if (getDetails & VideoDbDetailsStream)
       GetStreamDetails(details);
 
-    if (getDetails & VideoDbDetailsAll)
+    if (getDetails & VideoDbDetailsCast)
     {
       GetCast(details.m_iDbId, MEDIA::TYPE::MUSIC_VIDEO, details.m_cast);
     }
@@ -5674,6 +6398,8 @@ void CVideoDatabase::GetDetailsForList(const std::vector<CVideoInfoTag*>& tags,
     available &= ~(VideoDbDetailsTag | VideoDbDetailsShowLink);
   else if (media_type == MEDIA::TYPE::TV_SHOW)
     available &= ~(VideoDbDetailsShowLink | VideoDbDetailsStream);
+  else if (media_type == MEDIA::TYPE::MUSIC_VIDEO)
+    available &= ~(VideoDbDetailsRating | VideoDbDetailsShowLink);
   const int wanted{getDetails & available};
 
   if (!(getDetails & LIST_DETAILS) || tags.empty() || !m_pDB || !m_pDS2)
@@ -5854,6 +6580,7 @@ bool CVideoDatabase::AddStreamDetailsForList(const std::vector<CVideoInfoTag*>& 
         m_pDS2->next();
       }
       m_pDS2->close();
+      AddStoredContentGeometryForList(byFile, list);
     }
     return true;
   }
@@ -5928,8 +6655,6 @@ bool CVideoDatabase::GetVideoSettings(const CFileItem &item, CVideoSettings &set
   return GetVideoSettings(GetFileId(item), settings);
 }
 
-/// \brief GetVideoSettings() obtains any saved video settings for the current file.
-/// \retval Returns true if the settings exist, false otherwise.
 bool CVideoDatabase::GetVideoSettings(const std::string &filePath, CVideoSettings &settings)
 {
   return GetVideoSettings(GetFileId(filePath), settings);
@@ -5961,13 +6686,12 @@ bool CVideoDatabase::GetVideoSettings(int idFile, CVideoSettings &settings)
       settings.m_NoiseReduction = m_pDS->fv("NoiseReduction").get_asFloat();
       settings.m_PostProcess = m_pDS->fv("PostProcess").get_asBool();
       settings.m_Sharpness = m_pDS->fv("Sharpness").get_asFloat();
-      settings.m_CustomZoomAmount = m_pDS->fv("ZoomAmount").get_asFloat();
       settings.m_CustomVerticalShift = m_pDS->fv("VerticalShift").get_asFloat();
       settings.m_Gamma = m_pDS->fv("Gamma").get_asFloat();
       settings.m_SubtitleDelay = m_pDS->fv("SubtitleDelay").get_asFloat();
       settings.m_SubtitleOn = m_pDS->fv("SubtitlesOn").get_asBool();
       settings.m_SubtitleStream = m_pDS->fv("SubtitleStream").get_asInt();
-      settings.m_ViewMode = m_pDS->fv("ViewMode").get_asInt();
+      settings.m_ViewMode = ViewModeFromStored(m_pDS->fv("ViewMode").get_asInt());
       settings.m_ResumeTime = m_pDS->fv("ResumeTime").get_asInt();
       settings.m_InterlaceMethod = (EINTERLACEMETHOD)m_pDS->fv("Deinterlace").get_asInt();
       settings.m_VolumeAmplification = m_pDS->fv("VolumeAmplification").get_asFloat();
@@ -5980,6 +6704,9 @@ bool CVideoDatabase::GetVideoSettings(int idFile, CVideoSettings &settings)
       settings.m_ToneMapParam = m_pDS->fv("TonemapParam").get_asFloat();
       settings.m_Orientation = m_pDS->fv("Orientation").get_asInt();
       settings.m_CenterMixLevel = m_pDS->fv("CenterMixLevel").get_asInt();
+      settings.m_declaredAspect = m_pDS->fv("DeclaredAspect").get_asFloat();
+      settings.m_declaredOn = m_pDS->fv("DeclaredOn").get_asString();
+      settings.m_detectedWhenDeclared = m_pDS->fv("DetectedWhenDeclared").get_asFloat();
       m_pDS->close();
       settings.m_isDefaultVideoSettings = false;
       return true;
@@ -5999,7 +6726,6 @@ void CVideoDatabase::SetVideoSettings(const CFileItem &item, const CVideoSetting
   SetVideoSettings(idFile, settings);
 }
 
-/// \brief Sets the settings for a particular video file
 void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
 {
   try
@@ -6018,13 +6744,12 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
       // update the item
       strSQL = PrepareSQL(
           "update settings set "
-          "Deinterlace=%i,ViewMode=%i,ZoomAmount=%f,PixelRatio=%f,VerticalShift=%f,"
+          "Deinterlace=%i,ViewMode=%i,PixelRatio=%f,VerticalShift=%f,"
           "AudioStream=%i,SubtitleStream=%i,SubtitleDelay=%f,SubtitlesOn=%i,Brightness=%f,Contrast="
           "%f,Gamma=%f,"
           "VolumeAmplification=%f,AudioDelay=%f,Sharpness=%f,NoiseReduction=%f,NonLinStretch=%i,"
           "PostProcess=%i,ScalingMethod=%i,",
           setting.m_InterlaceMethod, setting.m_ViewMode,
-          static_cast<double>(setting.m_CustomZoomAmount),
           static_cast<double>(setting.m_CustomPixelRatio),
           static_cast<double>(setting.m_CustomVerticalShift), setting.m_AudioStream,
           setting.m_SubtitleStream, static_cast<double>(setting.m_SubtitleDelay),
@@ -6036,15 +6761,18 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
           setting.m_PostProcess, setting.m_ScalingMethod);
       std::string strSQL2;
 
-      strSQL2 = PrepareSQL("ResumeTime=%i,StereoMode=%i,StereoInvert=%i,VideoStream=%i,"
-                           "TonemapMethod=%i,TonemapParam=%f,Orientation=%i,CenterMixLevel=%i,"
-                           "Hue=%f,Saturation=%f "
-                           "where idFile=%i\n",
-                           setting.m_ResumeTime, setting.m_StereoMode, setting.m_StereoInvert,
-                           setting.m_VideoStream, setting.m_ToneMapMethod,
-                           static_cast<double>(setting.m_ToneMapParam), setting.m_Orientation,
-                           setting.m_CenterMixLevel, static_cast<double>(setting.m_Hue),
-                           static_cast<double>(setting.m_Saturation), idFile);
+      strSQL2 = PrepareSQL(
+          "ResumeTime=%i,StereoMode=%i,StereoInvert=%i,VideoStream=%i,"
+          "TonemapMethod=%i,TonemapParam=%f,Orientation=%i,CenterMixLevel=%i,"
+          "Hue=%f,Saturation=%f,"
+          "DeclaredAspect=%f,DeclaredOn='%s',DetectedWhenDeclared=%f "
+          "where idFile=%i\n",
+          setting.m_ResumeTime, setting.m_StereoMode, setting.m_StereoInvert, setting.m_VideoStream,
+          setting.m_ToneMapMethod, static_cast<double>(setting.m_ToneMapParam),
+          setting.m_Orientation, setting.m_CenterMixLevel, static_cast<double>(setting.m_Hue),
+          static_cast<double>(setting.m_Saturation), static_cast<double>(setting.m_declaredAspect),
+          setting.m_declaredOn.c_str(), static_cast<double>(setting.m_detectedWhenDeclared),
+          idFile);
       strSQL += strSQL2;
       m_pDS->exec(strSQL);
       return ;
@@ -6052,20 +6780,18 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
     else
     { // add the items
       m_pDS->close();
-      strSQL =
-          "INSERT INTO settings (idFile,Deinterlace,ViewMode,ZoomAmount,PixelRatio, VerticalShift, "
-          "AudioStream,SubtitleStream,SubtitleDelay,SubtitlesOn,Brightness,"
-          "Contrast,Gamma,VolumeAmplification,AudioDelay,"
-          "ResumeTime,"
-          "Sharpness,NoiseReduction,NonLinStretch,PostProcess,ScalingMethod,StereoMode,"
-          "StereoInvert,VideoStream,TonemapMethod,TonemapParam,Orientation,CenterMixLevel,"
-          "Hue,Saturation) "
-          "VALUES ";
+      strSQL = "INSERT INTO settings (idFile,Deinterlace,ViewMode,PixelRatio, VerticalShift, "
+               "AudioStream,SubtitleStream,SubtitleDelay,SubtitlesOn,Brightness,"
+               "Contrast,Gamma,VolumeAmplification,AudioDelay,"
+               "ResumeTime,"
+               "Sharpness,NoiseReduction,NonLinStretch,PostProcess,ScalingMethod,StereoMode,"
+               "StereoInvert,VideoStream,TonemapMethod,TonemapParam,Orientation,CenterMixLevel,"
+               "Hue,Saturation,DeclaredAspect,DeclaredOn,DetectedWhenDeclared) "
+               "VALUES ";
       strSQL += PrepareSQL(
-          "(%i,%i,%i,%f,%f,%f,%i,%i,%f,%i,%f,%f,%f,%f,%f,%i,%f,%f,%i,%i,%i,%i,%i,%i,%i,%f,%i,%i,%f,"
-          "%f)",
+          "(%i,%i,%i,%f,%f,%i,%i,%f,%i,%f,%f,%f,%f,%f,%i,%f,%f,%i,%i,%i,%i,%i,%i,%i,%f,%i,%i,%f,"
+          "%f,%f,'%s',%f)",
           idFile, setting.m_InterlaceMethod, setting.m_ViewMode,
-          static_cast<double>(setting.m_CustomZoomAmount),
           static_cast<double>(setting.m_CustomPixelRatio),
           static_cast<double>(setting.m_CustomVerticalShift), setting.m_AudioStream,
           setting.m_SubtitleStream, static_cast<double>(setting.m_SubtitleDelay),
@@ -6078,7 +6804,8 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
           setting.m_StereoMode, setting.m_StereoInvert, setting.m_VideoStream,
           setting.m_ToneMapMethod, static_cast<double>(setting.m_ToneMapParam),
           setting.m_Orientation, setting.m_CenterMixLevel, static_cast<double>(setting.m_Hue),
-          static_cast<double>(setting.m_Saturation));
+          static_cast<double>(setting.m_Saturation), static_cast<double>(setting.m_declaredAspect),
+          setting.m_declaredOn.c_str(), static_cast<double>(setting.m_detectedWhenDeclared));
       m_pDS->exec(strSQL);
     }
   }
@@ -6090,6 +6817,9 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
 
 void CVideoDatabase::UpdateArtForItem(int mediaId, const std::string& mediaType) const
 {
+  if (!m_announceUpdates)
+    return;
+
   AnnounceUpdate(mediaType, mediaId);
 }
 
@@ -6460,8 +7190,6 @@ std::vector<std::string> CVideoDatabase::GetAvailableArtTypesForItem(int mediaId
   return {};
 }
 
-/// \brief GetStackTimes() obtains any saved video times for the stacked file
-/// \retval Returns true if the stack times exist, false otherwise.
 bool CVideoDatabase::GetStackTimes(const std::string& filePath,
                                    std::vector<std::chrono::milliseconds>& times)
 {
@@ -6501,7 +7229,6 @@ bool CVideoDatabase::GetStackTimes(const std::string& filePath,
   return false;
 }
 
-/// \brief Sets the stack times for a particular video file
 void CVideoDatabase::SetStackTimes(const std::string& filePath,
                                    const std::vector<std::chrono::milliseconds>& times)
 {
@@ -6535,20 +7262,29 @@ void CVideoDatabase::SetStackTimes(const std::string& filePath,
 void CVideoDatabase::RemoveContentForPath(const std::string& strPath,
                                           CGUIDialogProgress* progress /* = nullptr */)
 {
-  if(URIUtils::IsMultiPath(strPath))
-  {
-    std::vector<std::string> paths;
-    CMultiPathDirectory::GetPaths(strPath, paths);
-
-    for (const auto& path : paths)
-      RemoveContentForPath(path, progress);
-  }
-
   try
   {
     if (nullptr == m_pDB)
       return;
     if (nullptr == m_pDS)
+      return;
+
+    // The records under the path, and for a multipath those under each of its paths, so that one
+    // progress dialog covers them all
+    std::vector<std::pair<int, std::string>> paths;
+    std::vector<std::string> pending{strPath};
+    while (!pending.empty())
+    {
+      const std::string pendingPath{std::move(pending.back())};
+      pending.pop_back();
+      GetSubPaths(pendingPath, paths, false);
+      std::vector<std::string> multiPaths;
+      if (URIUtils::IsMultiPath(pendingPath) &&
+          CMultiPathDirectory::GetPaths(pendingPath, multiPaths))
+        pending.insert(pending.end(), multiPaths.begin(), multiPaths.end());
+    }
+    // Nothing to remove, so no progress to show
+    if (paths.empty())
       return;
 
     if (progress)
@@ -6561,8 +7297,6 @@ void CVideoDatabase::RemoveContentForPath(const std::string& strPath,
       progress->Open();
       progress->ShowProgressBar(true);
     }
-    std::vector<std::pair<int, std::string> > paths;
-    GetSubPaths(strPath, paths, false);
     int iCurr = 0;
     for (const auto& [pathId, path] : paths)
     {
@@ -6715,9 +7449,12 @@ bool CVideoDatabase::ScraperInUse(const std::string &scraperID) const
 
 bool CVideoDatabase::LookupByFolders(const std::string &path, bool shows)
 {
+  // A playlist's path (bluray://.../BDMV/PLAYLIST/) is deeper than its disc's, so would be taken
+  // for a folder below the source's root
+  const std::string itemPath{URIUtils::IsBlurayPath(path) ? URIUtils::GetDiscFile(path) : path};
   SScanSettings settings;
   bool foundDirectly = false;
-  ScraperPtr scraper = GetScraperForPath(path, settings, foundDirectly);
+  ScraperPtr scraper = GetScraperForPath(itemPath, settings, foundDirectly);
   if (scraper && scraper->Content() == ContentType::TVSHOWS && !shows)
     return false; // episodes
   return settings.parent_name_root; // shows, movies, musicvids
@@ -6891,6 +7628,42 @@ int CVideoDatabase::GetPlayCount(const std::string& strFilenameAndPath)
   return GetPlayCount(GetFileId(strFilenameAndPath));
 }
 
+bool CVideoDatabase::IsWatched(MEDIA::TYPE type, int id) const
+{
+  std::string value;
+  switch (type)
+  {
+    using enum MEDIA::TYPE;
+    case TV_SHOW:
+      value = GetSingleValue("tvshow_view", "watchedcount", PrepareSQL("idShow = %i", id));
+      break;
+    case MOVIE:
+      value = GetSingleValue("movie_view", "playCount", PrepareSQL("idMovie = %i", id));
+      break;
+    case EPISODE:
+      value = GetSingleValue("episode_view", "playCount", PrepareSQL("idEpisode = %i", id));
+      break;
+    case MUSIC_VIDEO:
+      value = GetSingleValue("musicvideo_view", "playCount", PrepareSQL("idMVideo = %i", id));
+      break;
+    default:
+      return false;
+  }
+  return std::atoi(value.c_str()) > 0;
+}
+
+bool CVideoDatabase::CanClearLastPlayed(MEDIA::TYPE type,
+                                        int id,
+                                        std::optional<int> playCount) const
+{
+  return playCount ? *playCount <= 0 : !IsWatched(type, id);
+}
+
+bool CVideoDatabase::CanClearLastPlayed(const std::string& file, std::optional<int> playCount)
+{
+  return playCount ? *playCount <= 0 : GetPlayCount(file) <= 0;
+}
+
 int CVideoDatabase::GetPlayCount(const CFileItem &item)
 {
   return GetPlayCount(GetFileId(item));
@@ -6998,16 +7771,20 @@ void CVideoDatabase::UpdateFanart(const CFileItem& item, VideoDbContentType type
 
 CDateTime CVideoDatabase::SetPlayCount(const CFileItem& item, int count, const CDateTime& date)
 {
-  int id{-1};
-  if (item.HasProperty(ITEM::PROPERTY::ORIGINAL_LISTITEM_URL) &&
-      URIUtils::IsPlugin(item.GetProperty(ITEM::PROPERTY::ORIGINAL_LISTITEM_URL).asString()))
-  {
-    CFileItem item2(item);
-    item2.SetPath(item.GetProperty(ITEM::PROPERTY::ORIGINAL_LISTITEM_URL).asString());
-    id = AddFile(item2);
-  }
-  else
-    id = AddFile(item);
+  const std::string file{PlayCountFileOf(item)};
+  const int held{std::max(GetPlayCount(file), 0)};
+  const CDateTime lastPlayed{WritePlayCount(item, count, date)};
+  // An add-on's item can show a play count the database never had
+  if (lastPlayed.IsValid() && m_announceFileChanges &&
+      (held != count ||
+       (item.HasVideoInfoTag() && item.GetVideoInfoTag()->GetPlayCount() != count)))
+    AnnouncePlayCountChanged(file, count);
+  return lastPlayed;
+}
+
+CDateTime CVideoDatabase::WritePlayCount(const CFileItem& item, int count, const CDateTime& date)
+{
+  const int id{AddFile(item)};
   if (id < 0)
     return {};
 
@@ -7041,14 +7818,16 @@ CDateTime CVideoDatabase::SetPlayCount(const CFileItem& item, int count, const C
     // We only need to announce changes to video items in the library
     if (item.HasVideoInfoTag() && item.GetVideoInfoTag()->m_iDbId > 0)
     {
-      CVariant data;
-      if (CVideoLibraryQueue::GetInstance().IsScanningLibrary())
-        data["transaction"] = true;
-      // Only provide the "playcount" value if it has actually changed
+      ANNOUNCEMENT::EVENT::LIBRARY::Update update{
+          .type = item.GetVideoInfoTag()->GetMediaType(),
+          .id = item.GetVideoInfoTag()->m_iDbId,
+          .item = std::make_shared<CFileItem>(item),
+          .transaction = CVideoLibraryQueue::GetInstance().IsScanningLibrary()};
+      // Only provide the play count if it has actually changed
       if (item.GetVideoInfoTag()->GetPlayCount() != count)
-        data["playcount"] = count;
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnUpdate",
-                                                         std::make_shared<CFileItem>(item), data);
+        update.playCount = count;
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::VideoLibraryEvent{std::move(update)});
     }
 
     return lastPlayed;
@@ -7068,7 +7847,7 @@ CDateTime CVideoDatabase::IncrementPlayCount(const CFileItem& item)
 
 CDateTime CVideoDatabase::UpdateLastPlayed(const CFileItem& item)
 {
-  return SetPlayCount(item, GetPlayCount(item), CDateTime::GetCurrentDateTime());
+  return WritePlayCount(item, GetPlayCount(item), CDateTime::GetCurrentDateTime());
 }
 
 void CVideoDatabase::UpdateMovieTitle(int idMovie,
@@ -7161,7 +7940,6 @@ bool CVideoDatabase::UpdateVideoSortTitle(int idDb,
   return false;
 }
 
-/// \brief EraseVideoSettings() Erases the videoSettings table and reconstructs it
 void CVideoDatabase::EraseVideoSettings(const CFileItem &item)
 {
   int idFile = GetFileId(item);
@@ -7233,7 +8011,7 @@ bool CVideoDatabase::GetGenresNav(const std::string& strBaseDir,
                                   const Filter& filter /* = Filter() */,
                                   bool countOnly /* = false */)
 {
-  return GetNavCommon(strBaseDir, items, "genre", idContent, filter, countOnly);
+  return GetNavCommon(strBaseDir, items, MEDIA::TYPE::GENRE, idContent, filter, countOnly);
 }
 
 bool CVideoDatabase::GetCountriesNav(const std::string& strBaseDir,
@@ -7242,7 +8020,7 @@ bool CVideoDatabase::GetCountriesNav(const std::string& strBaseDir,
                                      const Filter& filter /* = Filter() */,
                                      bool countOnly /* = false */)
 {
-  return GetNavCommon(strBaseDir, items, "country", idContent, filter, countOnly);
+  return GetNavCommon(strBaseDir, items, MEDIA::TYPE::COUNTRY, idContent, filter, countOnly);
 }
 
 bool CVideoDatabase::GetStudiosNav(const std::string& strBaseDir,
@@ -7251,16 +8029,17 @@ bool CVideoDatabase::GetStudiosNav(const std::string& strBaseDir,
                                    const Filter& filter /* = Filter() */,
                                    bool countOnly /* = false */)
 {
-  return GetNavCommon(strBaseDir, items, "studio", idContent, filter, countOnly);
+  return GetNavCommon(strBaseDir, items, MEDIA::TYPE::STUDIO, idContent, filter, countOnly);
 }
 
 bool CVideoDatabase::GetNavCommon(const std::string& strBaseDir,
                                   CFileItemList& items,
-                                  const char* type,
+                                  MEDIA::TYPE kind,
                                   VideoDbContentType idContent /* = UNKNOWN */,
                                   const Filter& filter /* = Filter() */,
                                   bool countOnly /* = false */)
 {
+  const char* type{NavTableOf(kind)};
   try
   {
     if (nullptr == m_pDB)
@@ -7288,7 +8067,7 @@ bool CVideoDatabase::GetNavCommon(const std::string& strBaseDir,
       {
         view       = NameOf(MEDIA::TYPE::EPISODE);
         // in order to make use of FieldPlaycount in smart playlists we need an extra join
-        if (StringUtils::EqualsNoCase(type, "tag"))
+        if (kind == MEDIA::TYPE::TAG)
           extraJoin  = PrepareSQL("JOIN tvshow_view ON tvshow_view.idShow = tag_link.media_id AND tag_link.media_type='tvshow'");
       }
       else if (idContent == VideoDbContentType::MUSICVIDEOS)
@@ -7401,14 +8180,12 @@ bool CVideoDatabase::GetNavCommon(const std::string& strBaseDir,
       {
         const auto& [label, playcount] = details;
 
-        auto pItem = std::make_shared<CFileItem>(label);
-        pItem->GetVideoInfoTag()->m_iDbId = dbId;
-        pItem->GetVideoInfoTag()->m_type = type;
-
         CVideoDbUrl itemUrl = videoUrl;
         const std::string path = StringUtils::Format("{}/", dbId);
         itemUrl.AppendPath(path);
-        pItem->SetPath(itemUrl.ToString());
+        auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), label);
+        pItem->GetVideoInfoTag()->m_iDbId = dbId;
+        pItem->GetVideoInfoTag()->SetMediaType(kind);
 
         pItem->SetFolder(true);
         if (idContent == VideoDbContentType::MOVIES || idContent == VideoDbContentType::MUSICVIDEOS)
@@ -7424,14 +8201,12 @@ bool CVideoDatabase::GetNavCommon(const std::string& strBaseDir,
     {
       while (!m_pDS->eof())
       {
-        auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
-        pItem->GetVideoInfoTag()->m_iDbId = m_pDS->fv(0).get_asInt();
-        pItem->GetVideoInfoTag()->m_type = type;
-
         CVideoDbUrl itemUrl = videoUrl;
         std::string path = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
         itemUrl.AppendPath(path);
-        pItem->SetPath(itemUrl.ToString());
+        auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), m_pDS->fv(1).get_asString());
+        pItem->GetVideoInfoTag()->m_iDbId = m_pDS->fv(0).get_asInt();
+        pItem->GetVideoInfoTag()->SetMediaType(kind);
 
         pItem->SetFolder(true);
         pItem->SetLabelPreformatted(true);
@@ -7460,7 +8235,7 @@ bool CVideoDatabase::GetTagsNav(const std::string& strBaseDir,
                                 const Filter& filter /* = Filter() */,
                                 bool countOnly /* = false */)
 {
-  return GetNavCommon(strBaseDir, items, "tag", idContent, filter, countOnly);
+  return GetNavCommon(strBaseDir, items, MEDIA::TYPE::TAG, idContent, filter, countOnly);
 }
 
 bool CVideoDatabase::GetSetsNav(const std::string& strBaseDir,
@@ -7596,6 +8371,9 @@ bool CVideoDatabase::GetMusicVideoAlbumsNav(const std::string& strBaseDir, CFile
     std::list <int> idMVideoList;
     std::list <std::pair<std::string, std::string>> idData;
 
+    items.SetFastLookup(true);
+    const int firstNewItem{items.Size()};
+
     while (!m_pDS->eof())
     {
       bool isAlbum = true;
@@ -7607,15 +8385,18 @@ bool CVideoDatabase::GetMusicVideoAlbumsNav(const std::string& strBaseDir, CFile
         isAlbum = false;
       }
 
-      CFileItemPtr pItem(new CFileItem(strAlbum));
-
       CVideoDbUrl itemUrl = videoUrl;
       std::string path = StringUtils::Format("{}/", idMVideo);
       if (!isAlbum)
       {
         itemUrl.AddOption("albumid", idMVideo);
         path += std::to_string(idMVideo);
+      }
+      itemUrl.AppendPath(path);
+      CFileItemPtr pItem(new CFileItem(itemUrl.ToString(), strAlbum));
 
+      if (!isAlbum)
+      {
         strSQL = PrepareSQL(
             "SELECT type, url FROM art WHERE media_id = %i AND media_type = 'musicvideo'",
             idMVideo);
@@ -7627,8 +8408,6 @@ bool CVideoDatabase::GetMusicVideoAlbumsNav(const std::string& strBaseDir, CFile
         }
         m_pDS2->close();
       }
-      itemUrl.AppendPath(path);
-      pItem->SetPath(itemUrl.ToString());
       pItem->SetFolder(isAlbum);
       pItem->SetLabelPreformatted(true);
 
@@ -7646,7 +8425,7 @@ bool CVideoDatabase::GetMusicVideoAlbumsNav(const std::string& strBaseDir, CFile
     }
     m_pDS->close();
 
-    for (int i = 0; i < items.Size(); i++)
+    for (int i = firstNewItem; i < items.Size(); i++)
     {
       CVideoInfoTag details;
 
@@ -7689,7 +8468,7 @@ bool CVideoDatabase::GetWritersNav(const std::string& strBaseDir,
                                    const Filter& filter /* = Filter() */,
                                    bool countOnly /* = false */)
 {
-  return GetPeopleNav(strBaseDir, items, "writer", idContent, filter, countOnly);
+  return GetPeopleNav(strBaseDir, items, MEDIA::TYPE::WRITER, idContent, filter, countOnly);
 }
 
 bool CVideoDatabase::GetDirectorsNav(const std::string& strBaseDir,
@@ -7698,7 +8477,7 @@ bool CVideoDatabase::GetDirectorsNav(const std::string& strBaseDir,
                                      const Filter& filter /* = Filter() */,
                                      bool countOnly /* = false */)
 {
-  return GetPeopleNav(strBaseDir, items, "director", idContent, filter, countOnly);
+  return GetPeopleNav(strBaseDir, items, MEDIA::TYPE::DIRECTOR, idContent, filter, countOnly);
 }
 
 bool CVideoDatabase::GetActorsNav(const std::string& strBaseDir,
@@ -7707,7 +8486,7 @@ bool CVideoDatabase::GetActorsNav(const std::string& strBaseDir,
                                   const Filter& filter /* = Filter() */,
                                   bool countOnly /* = false */)
 {
-  if (GetPeopleNav(strBaseDir, items, "actor", idContent, filter, countOnly))
+  if (GetPeopleNav(strBaseDir, items, MEDIA::TYPE::ACTOR, idContent, filter, countOnly))
   { // set thumbs - ideally this should be in the normal thumb setting routines
     for (int i = 0; i < items.Size() && !countOnly; i++)
     {
@@ -7724,11 +8503,12 @@ bool CVideoDatabase::GetActorsNav(const std::string& strBaseDir,
 
 bool CVideoDatabase::GetPeopleNav(const std::string& strBaseDir,
                                   CFileItemList& items,
-                                  const char* type,
+                                  MEDIA::TYPE kind,
                                   VideoDbContentType idContent /* = UNKNOWN */,
                                   const Filter& filter /* = Filter() */,
                                   bool countOnly /* = false */)
 {
+  const char* type{NavTableOf(kind)};
   if (nullptr == m_pDB)
     return false;
   if (nullptr == m_pDS)
@@ -7931,18 +8711,16 @@ bool CVideoDatabase::GetPeopleNav(const std::string& strBaseDir,
 
       for (const auto& [actorId, actor] : mapActors)
       {
-        auto pItem = std::make_shared<CFileItem>(actor.name);
-
         CVideoDbUrl itemUrl = videoUrl;
         std::string path = StringUtils::Format("{}/", actorId);
         itemUrl.AppendPath(path);
-        pItem->SetPath(itemUrl.ToString());
+        auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), actor.name);
 
         pItem->SetFolder(true);
         pItem->GetVideoInfoTag()->SetPlayCount(actor.playcount);
         pItem->GetVideoInfoTag()->m_strPictureURL.ParseFromData(actor.thumb);
         pItem->GetVideoInfoTag()->m_iDbId = actorId;
-        pItem->GetVideoInfoTag()->m_type = type;
+        pItem->GetVideoInfoTag()->SetMediaType(kind);
         pItem->GetVideoInfoTag()->m_relevance = actor.appearances;
         if (idContent == VideoDbContentType::MUSICVIDEOS)
         {
@@ -7959,17 +8737,15 @@ bool CVideoDatabase::GetPeopleNav(const std::string& strBaseDir,
       {
         try
         {
-          auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
-
           CVideoDbUrl itemUrl = videoUrl;
           std::string path = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
           itemUrl.AppendPath(path);
-          pItem->SetPath(itemUrl.ToString());
+          auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), m_pDS->fv(1).get_asString());
 
           pItem->SetFolder(true);
           pItem->GetVideoInfoTag()->m_strPictureURL.ParseFromData(m_pDS->fv(2).get_asString());
           pItem->GetVideoInfoTag()->m_iDbId = m_pDS->fv(0).get_asInt();
-          pItem->GetVideoInfoTag()->m_type = type;
+          pItem->GetVideoInfoTag()->SetMediaType(kind);
           if (idContent != VideoDbContentType::TVSHOWS)
           {
             // fv(4) is the number of videos watched, fv(3) is the total number.  We set the playcount
@@ -8120,12 +8896,10 @@ bool CVideoDatabase::GetYearsNav(const std::string& strBaseDir,
 
         const auto& [yearAsString, playCount] = details;
 
-        auto pItem = std::make_shared<CFileItem>(yearAsString);
-
         CVideoDbUrl itemUrl = videoUrl;
         std::string path = StringUtils::Format("{}/", year);
         itemUrl.AppendPath(path);
-        pItem->SetPath(itemUrl.ToString());
+        auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), yearAsString);
 
         pItem->SetFolder(true);
         if (idContent == VideoDbContentType::MOVIES || idContent == VideoDbContentType::MUSICVIDEOS)
@@ -8156,12 +8930,11 @@ bool CVideoDatabase::GetYearsNav(const std::string& strBaseDir,
           m_pDS->next();
           continue;
         }
-        auto pItem = std::make_shared<CFileItem>(strLabel);
 
         CVideoDbUrl itemUrl = videoUrl;
         std::string path = StringUtils::Format("{}/", lYear);
         itemUrl.AppendPath(path);
-        pItem->SetPath(itemUrl.ToString());
+        auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), strLabel);
 
         pItem->SetFolder(true);
         if (idContent == VideoDbContentType::MOVIES || idContent == VideoDbContentType::MUSICVIDEOS)
@@ -8292,7 +9065,6 @@ bool CVideoDatabase::GetSeasonsByWhere(const std::string& strBaseDir, const Filt
             strLabel = StringUtils::Format(
                 CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20358), iSeason);
         }
-        auto pItem = std::make_shared<CFileItem>(strLabel);
 
         CVideoDbUrl itemUrl = videoUrl;
         std::string strDir;
@@ -8300,7 +9072,7 @@ bool CVideoDatabase::GetSeasonsByWhere(const std::string& strBaseDir, const Filt
           strDir += StringUtils::Format("{}/", showId);
         strDir += StringUtils::Format("{}/", iSeason);
         itemUrl.AppendPath(strDir);
-        pItem->SetPath(itemUrl.ToString());
+        auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), strLabel);
 
         pItem->SetFolder(true);
         pItem->GetVideoInfoTag()->m_strTitle = strLabel;
@@ -8361,9 +9133,12 @@ bool CVideoDatabase::GetSeasonsByWhere(const std::string& strBaseDir, const Filt
   return false;
 }
 
-bool CVideoDatabase::GetSortedVideos(MEDIA::TYPE mediaType, const std::string& strBaseDir,
-                                     const SortDescription &sortDescription, CFileItemList& items,
-                                     const Filter &filter /* = Filter() */)
+bool CVideoDatabase::GetSortedVideos(MEDIA::TYPE mediaType,
+                                     const std::string& strBaseDir,
+                                     const SortDescription& sortDescription,
+                                     CFileItemList& items,
+                                     const Filter& filter /* = Filter() */,
+                                     int getDetails /* = VideoDbDetailsNone */)
 {
   if (nullptr == m_pDB || nullptr == m_pDS)
     return false;
@@ -8395,13 +9170,13 @@ bool CVideoDatabase::GetSortedVideos(MEDIA::TYPE mediaType, const std::string& s
 
   bool success = false;
   if (mediaType == MEDIA::TYPE::MOVIE)
-    success = GetMoviesByWhere(strBaseDir, filter, items, sorting);
+    success = GetMoviesByWhere(strBaseDir, filter, items, sorting, getDetails);
   else if (mediaType == MEDIA::TYPE::TV_SHOW)
-    success = GetTvShowsByWhere(strBaseDir, filter, items, sorting);
+    success = GetTvShowsByWhere(strBaseDir, filter, items, sorting, getDetails);
   else if (mediaType == MEDIA::TYPE::EPISODE)
-    success = GetEpisodesByWhere(strBaseDir, filter, items, true, sorting);
+    success = GetEpisodesByWhere(strBaseDir, filter, items, sorting, getDetails);
   else if (mediaType == MEDIA::TYPE::MUSIC_VIDEO)
-    success = GetMusicVideosByWhere(strBaseDir, filter, items, true, sorting);
+    success = GetMusicVideosByWhere(strBaseDir, filter, items, sorting, getDetails);
   else
     return false;
 
@@ -8459,10 +9234,10 @@ bool CVideoDatabase::GetItems(const std::string& strBaseDir,
   }
   else if (StringUtils::EqualsNoCase(itemType, MEDIA::CONTENT::MUSICVIDEOS) &&
            mediaType == VideoDbContentType::MUSICVIDEOS)
-    return GetMusicVideosByWhere(strBaseDir, filter, items, true, sortDescription);
+    return GetMusicVideosByWhere(strBaseDir, filter, items, sortDescription);
   else if (StringUtils::EqualsNoCase(itemType, MEDIA::CONTENT::EPISODES) &&
            mediaType == VideoDbContentType::EPISODES)
-    return GetEpisodesByWhere(strBaseDir, filter, items, true, sortDescription);
+    return GetEpisodesByWhere(strBaseDir, filter, items, sortDescription);
   else if (StringUtils::EqualsNoCase(itemType, MEDIA::CONTENT::SEASONS) &&
            mediaType == VideoDbContentType::TVSHOWS)
     return GetSeasonsNav(strBaseDir, items);
@@ -8565,7 +9340,21 @@ bool CVideoDatabase::GetMoviesBySet(const std::string& baseDir, CFileItemList& i
   return GetMoviesByWhere(videoUrl.ToString(), filter, items, SortDescription(), VideoDbDetailsAll);
 }
 
-bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filter &filter, CFileItemList& items, const SortDescription &sortDescription /* = SortDescription() */, int getDetails /* = VideoDbDetailsNone */)
+bool CVideoDatabase::IsUnlocked(const std::string& path) const
+{
+  return m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
+         g_passwordManager.bMasterUser ||
+         g_passwordManager.IsDatabasePathUnlocked(
+             path, CMediaSourceSettings::GetInstance().GetSources(MediaSection::VIDEO));
+}
+
+bool CVideoDatabase::ListVideos(MEDIA::TYPE type,
+                                const std::string& baseDir,
+                                const Filter& filter,
+                                CFileItemList& items,
+                                const SortDescription& sortDescription,
+                                int getDetails,
+                                const ListRows& rows)
 {
   try
   {
@@ -8574,27 +9363,14 @@ bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filte
     if (nullptr == m_pDS)
       return false;
 
-    // parse the base path to get additional filters
-    CVideoDbUrl videoUrl;
-    Filter extFilter = filter;
-    SortDescription sorting = sortDescription;
-    if (!videoUrl.FromString(strBaseDir) || !GetFilter(videoUrl, extFilter, sorting))
-      return false;
-
-    const CUrlOptions::UrlOptions& options = videoUrl.GetOptions();
-
-    // navigation = from videoversions node
-    const bool videoVersionNav{options.contains("videoversionid")};
-    // navigation = list of assets of the movie
-    const bool assetsNav{options.contains("assetType")};
-    const bool flattenVersions{CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-        CSettings::SETTING_VIDEOLIBRARY_FLATTENVERSIONS)};
-
     int total = -1;
 
-    std::string strSQL = "select %s from movie_view ";
+    std::string strSQL{"SELECT %s FROM " + std::string{DatabaseUtils::ViewNameOf(type)} + " "};
+    CVideoDbUrl videoUrl;
     std::string strSQLExtra;
-    if (!CDatabase::BuildSQL(strSQLExtra, extFilter, strSQLExtra))
+    Filter extFilter = filter;
+    SortDescription sorting = sortDescription;
+    if (!BuildSQL(baseDir, strSQLExtra, extFilter, strSQLExtra, videoUrl, sorting))
       return false;
 
     // Apply the limiting directly here if there's no special sorting but limiting
@@ -8608,6 +9384,9 @@ bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filte
 
     strSQL = PrepareSQL(strSQL, !extFilter.fields.empty() ? extFilter.fields.c_str() : "*") + strSQLExtra;
 
+    // Made before the query, as making it can ask the database
+    const ListRow row{rows(videoUrl)};
+
     int iRowsFound = RunQuery(strSQL);
 
     // store the total value of items as a property
@@ -8620,89 +9399,21 @@ bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filte
 
     DatabaseResults results;
     results.reserve(iRowsFound);
-
-    if (!SortUtils::SortFromDataset(sortDescription, MEDIA::TYPE::MOVIE, *m_pDS, results))
+    if (!SortUtils::SortFromDataset(sorting, type, *m_pDS, results))
       return false;
 
     // get data from returned rows
     items.Reserve(results.size());
     std::vector<CVideoInfoTag*> listTags;
     listTags.reserve(results.size());
-    const query_data &data = m_pDS->get_result_set().records;
-    for (const auto &i : results)
+    const query_data& data = m_pDS->get_result_set().records;
+    for (const auto& i : results)
     {
       const auto targetRow = static_cast<unsigned int>(i.at(Field::ROW).asInteger());
-      const dbiplus::sql_record* const record = data.at(targetRow);
-
-      CVideoInfoTag movie = GetDetailsForMovie(record, getDetails & ~LIST_DETAILS);
-      if (m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
-          g_passwordManager.bMasterUser ||
-          g_passwordManager.IsDatabasePathUnlocked(
-              movie.m_strPath, CMediaSourceSettings::GetInstance().GetSources(MediaSection::VIDEO)))
-      {
-        const auto item{std::make_shared<CFileItem>(movie)};
-
-        std::string path;
-        CVideoDbUrl itemUrl{videoUrl};
-        if (videoVersionNav)
-        {
-          itemUrl.AppendPath(std::to_string(movie.m_iDbId));
-        }
-        else if (assetsNav)
-        {
-          // Display the name of the movie for a collection of movie assets rather than "Assets"
-          if (!items.HasProperty(ITEM::PROPERTY::CUSTOM_TITLE))
-            items.SetProperty(ITEM::PROPERTY::CUSTOM_TITLE, movie.GetTitle());
-
-          if (movie.IsDefaultVideoVersion())
-            item->Select(true);
-
-          itemUrl.AppendPath(std::to_string(movie.m_iFileId));
-
-          // Adjust item fields
-          // Use asset name as label instead of the movie name
-          item->SetLabel(movie.GetAssetInfo().GetTitle());
-        }
-        else
-        {
-          itemUrl.AppendPath(std::to_string(movie.m_iDbId));
-
-          if (flattenVersions && movie.HasVideoVersions())
-          {
-            static std::string versionPath{
-                std::to_string(static_cast<int>(VideoAssetType::VERSION)) + "/"};
-            itemUrl.AppendPath(versionPath);
-            itemUrl.AppendPath(std::to_string(movie.m_iFileId));
-            // for recognition by IsVideoAssetFile()
-            //! @todo figure out a more efficient and robust way
-            itemUrl.AddOption("assetType", static_cast<int>(VideoAssetType::VERSION));
-            //! @todo reset hasvideoversions/hasvideoextras or not? have to let the implementation
-            //! mature to decide.
-            //item->GetVideoInfoTag()->SetHasVideoVersions(false);
-            //item->GetVideoInfoTag()->SetHasVideoExtras(false);
-          }
-          else if (!flattenVersions && (movie.HasVideoVersions() || movie.HasVideoExtras()))
-          {
-            // Turn a movie with versions or extras into a folder item that navigates to a list of
-            // the versions and a virtual Extras folder (special assetType -2 value).
-            static std::string hybridFolderPath{
-                std::to_string(static_cast<int>(VideoAssetType::VERSIONSANDEXTRASFOLDER)) + "/"};
-            item->SetProperty(ITEM::PROPERTY::IS_HYBRID_FOLDER, true);
-            item->SetFolder(true);
-            itemUrl.AppendPath(hybridFolderPath);
-          }
-        }
-
-        item->SetPath(itemUrl.ToString());
-        item->SetDynPath(std::move(movie.m_strFileNameAndPath));
-
-        item->SetOverlayImage(movie.GetPlayCount() > 0 ? CGUIListItem::ICON_OVERLAY_WATCHED
-                                                       : CGUIListItem::ICON_OVERLAY_UNWATCHED);
-        items.Add(item);
-        listTags.push_back(item->GetVideoInfoTag());
-      }
+      if (CVideoInfoTag * tag{row(data.at(targetRow), getDetails & ~LIST_DETAILS, items)})
+        listTags.push_back(tag);
     }
-    GetDetailsForList(listTags, MEDIA::TYPE::MOVIE, getDetails);
+    GetDetailsForList(listTags, type, getDetails);
 
     // cleanup
     m_pDS->close();
@@ -8710,9 +9421,104 @@ bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filte
   }
   catch (...)
   {
-    CLog::LogF(LOGERROR, "failed");
+    CLog::LogF(LOGERROR, "({}) failed", type);
   }
   return false;
+}
+
+bool CVideoDatabase::GetMoviesByWhere(
+    const std::string& strBaseDir,
+    const Filter& filter,
+    CFileItemList& items,
+    const SortDescription& sortDescription /* = SortDescription() */,
+    int getDetails /* = VideoDbDetailsNone */)
+{
+  const ListRows rows{
+      [this](const CVideoDbUrl& videoUrl) -> ListRow
+      {
+        const CUrlOptions::UrlOptions& options = videoUrl.GetOptions();
+
+        // navigation = from videoversions node
+        const bool videoVersionNav{options.contains("videoversionid")};
+        // navigation = list of assets of the movie
+        const bool assetsNav{options.contains("assetType")};
+        const bool flattenVersions{CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+            CSettings::SETTING_VIDEOLIBRARY_FLATTENVERSIONS)};
+
+        return [this, videoUrl, videoVersionNav, assetsNav,
+                flattenVersions](const dbiplus::sql_record* record, int details,
+                                 CFileItemList& items) -> CVideoInfoTag*
+        {
+          CVideoInfoTag movie = GetDetailsForMovie(record, details);
+          if (!IsUnlocked(movie.m_strPath))
+            return nullptr;
+
+          CVideoDbUrl itemUrl{videoUrl};
+          bool hybridFolder{false};
+          if (videoVersionNav)
+          {
+            itemUrl.AppendPath(std::to_string(movie.m_iDbId));
+          }
+          else if (assetsNav)
+          {
+            // Display the name of the movie for a collection of movie assets rather than "Assets"
+            if (!items.HasProperty(ITEM::PROPERTY::CUSTOM_TITLE))
+              items.SetProperty(ITEM::PROPERTY::CUSTOM_TITLE, movie.GetTitle());
+
+            itemUrl.AppendPath(std::to_string(movie.m_iFileId));
+          }
+          else
+          {
+            itemUrl.AppendPath(std::to_string(movie.m_iDbId));
+
+            if (flattenVersions && movie.HasVideoVersions())
+            {
+              static std::string versionPath{
+                  std::to_string(static_cast<int>(VideoAssetType::VERSION)) + "/"};
+              itemUrl.AppendPath(versionPath);
+              itemUrl.AppendPath(std::to_string(movie.m_iFileId));
+              // for recognition by IsVideoAssetFile()
+              //! @todo figure out a more efficient and robust way
+              itemUrl.AddOption("assetType", static_cast<int>(VideoAssetType::VERSION));
+              //! @todo reset hasvideoversions/hasvideoextras or not? have to let the implementation
+              //! mature to decide.
+            }
+            else if (!flattenVersions && (movie.HasVideoVersions() || movie.HasVideoExtras()))
+            {
+              // Turn a movie with versions or extras into a folder item that navigates to a list of
+              // the versions and a virtual Extras folder (special assetType -2 value).
+              static std::string hybridFolderPath{
+                  std::to_string(static_cast<int>(VideoAssetType::VERSIONSANDEXTRASFOLDER)) + "/"};
+              hybridFolder = true;
+              itemUrl.AppendPath(hybridFolderPath);
+            }
+          }
+
+          const auto item{std::make_shared<CFileItem>(itemUrl.ToString(), movie)};
+          if (!videoVersionNav && assetsNav)
+          {
+            if (movie.IsDefaultVideoVersion())
+              item->Select(true);
+
+            // Adjust item fields
+            // Use asset name as label instead of the movie name
+            item->SetLabel(movie.GetAssetInfo().GetTitle());
+          }
+          if (hybridFolder)
+          {
+            item->SetProperty(ITEM::PROPERTY::IS_HYBRID_FOLDER, true);
+            item->SetFolder(true);
+          }
+          item->SetDynPath(std::move(movie.m_strFileNameAndPath));
+
+          item->SetOverlayImage(movie.GetPlayCount() > 0 ? CGUIListItem::ICON_OVERLAY_WATCHED
+                                                         : CGUIListItem::ICON_OVERLAY_UNWATCHED);
+          items.Add(item);
+          return item->GetVideoInfoTag();
+        };
+      }};
+  return ListVideos(MEDIA::TYPE::MOVIE, strBaseDir, filter, items, sortDescription, getDetails,
+                    rows);
 }
 
 bool CVideoDatabase::GetTvShowsNav(const std::string& strBaseDir, CFileItemList& items,
@@ -8744,92 +9550,32 @@ bool CVideoDatabase::GetTvShowsNav(const std::string& strBaseDir, CFileItemList&
 
 bool CVideoDatabase::GetTvShowsByWhere(const std::string& strBaseDir, const Filter &filter, CFileItemList& items, const SortDescription &sortDescription /* = SortDescription() */, int getDetails /* = VideoDbDetailsNone */)
 {
-  try
-  {
-    if (nullptr == m_pDB)
-      return false;
-    if (nullptr == m_pDS)
-      return false;
+  const ListRows rows{[this](const CVideoDbUrl& videoUrl) -> ListRow
+                      {
+                        return [this, videoUrl](const dbiplus::sql_record* record, int details,
+                                                CFileItemList& items) -> CVideoInfoTag*
+                        {
+                          CVideoDbUrl itemUrl = videoUrl;
+                          std::string path = StringUtils::Format("{}/", record->at(0).get_asInt());
+                          itemUrl.AppendPath(path);
+                          auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), true);
+                          CVideoInfoTag movie = GetDetailsForTvShow(record, details, pItem.get());
+                          if (!IsUnlocked(movie.m_strPath))
+                            return nullptr;
 
-    int total = -1;
+                          pItem->SetFromVideoInfoTag(movie);
 
-    std::string strSQL = "SELECT %s FROM tvshow_view ";
-    CVideoDbUrl videoUrl;
-    std::string strSQLExtra;
-    Filter extFilter = filter;
-    SortDescription sorting = sortDescription;
-    if (!BuildSQL(strBaseDir, strSQLExtra, extFilter, strSQLExtra, videoUrl, sorting))
-      return false;
-
-    // Apply the limiting directly here if there's no special sorting but limiting
-    if (extFilter.limit.empty() && sorting.sortBy == SortBy::NONE &&
-        (sorting.limitStart > 0 || sorting.limitEnd > 0 ||
-         (sorting.limitStart == 0 && sorting.limitEnd == 0)))
-    {
-      total = GetSingleValueInt(PrepareSQL(strSQL, "COUNT(1)") + strSQLExtra, *m_pDS);
-      strSQLExtra += DatabaseUtils::BuildLimitClause(sorting.limitEnd, sorting.limitStart);
-    }
-
-    strSQL = PrepareSQL(strSQL, !extFilter.fields.empty() ? extFilter.fields.c_str() : "*") + strSQLExtra;
-
-    int iRowsFound = RunQuery(strSQL);
-
-    // store the total value of items as a property
-    if (total < iRowsFound)
-      total = iRowsFound;
-    items.SetProperty("total", total);
-
-    if (iRowsFound <= 0)
-      return iRowsFound == 0;
-
-    DatabaseResults results;
-    results.reserve(iRowsFound);
-    if (!SortUtils::SortFromDataset(sorting, MEDIA::TYPE::TV_SHOW, *m_pDS, results))
-      return false;
-
-    // get data from returned rows
-    items.Reserve(results.size());
-    std::vector<CVideoInfoTag*> listTags;
-    listTags.reserve(results.size());
-    const query_data &data = m_pDS->get_result_set().records;
-    for (const auto &i : results)
-    {
-      const auto targetRow = static_cast<unsigned int>(i.at(Field::ROW).asInteger());
-      const dbiplus::sql_record* const record = data.at(targetRow);
-
-      auto pItem = std::make_shared<CFileItem>();
-      CVideoInfoTag movie = GetDetailsForTvShow(record, getDetails & ~LIST_DETAILS, pItem.get());
-      if (m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
-          g_passwordManager.bMasterUser ||
-          g_passwordManager.IsDatabasePathUnlocked(
-              movie.m_strPath, CMediaSourceSettings::GetInstance().GetSources(MediaSection::VIDEO)))
-      {
-        pItem->SetFromVideoInfoTag(movie);
-
-        CVideoDbUrl itemUrl = videoUrl;
-        std::string path = StringUtils::Format("{}/", record->at(0).get_asInt());
-        itemUrl.AppendPath(path);
-        pItem->SetPath(itemUrl.ToString());
-
-        pItem->SetOverlayImage((pItem->GetVideoInfoTag()->GetPlayCount() > 0) &&
-                                       (pItem->GetVideoInfoTag()->m_iEpisode > 0)
-                                   ? CGUIListItem::ICON_OVERLAY_WATCHED
-                                   : CGUIListItem::ICON_OVERLAY_UNWATCHED);
-        listTags.push_back(pItem->GetVideoInfoTag());
-        items.Add(std::move(pItem));
-      }
-    }
-    GetDetailsForList(listTags, MEDIA::TYPE::TV_SHOW, getDetails);
-
-    // cleanup
-    m_pDS->close();
-    return true;
-  }
-  catch (...)
-  {
-    CLog::LogF(LOGERROR, "failed");
-  }
-  return false;
+                          pItem->SetOverlayImage((pItem->GetVideoInfoTag()->GetPlayCount() > 0) &&
+                                                         (pItem->GetVideoInfoTag()->m_iEpisode > 0)
+                                                     ? CGUIListItem::ICON_OVERLAY_WATCHED
+                                                     : CGUIListItem::ICON_OVERLAY_UNWATCHED);
+                          CVideoInfoTag* tag{pItem->GetVideoInfoTag()};
+                          items.Add(std::move(pItem));
+                          return tag;
+                        };
+                      }};
+  return ListVideos(MEDIA::TYPE::TV_SHOW, strBaseDir, filter, items, sortDescription, getDetails,
+                    rows);
 }
 
 bool CVideoDatabase::GetEpisodesNav(const std::string& strBaseDir, CFileItemList& items, int idGenre, int idYear, int idActor, int idDirector, int idShow, int idSeason, const SortDescription &sortDescription /* = SortDescription() */, int getDetails /* = VideoDbDetailsNone */)
@@ -8858,7 +9604,7 @@ bool CVideoDatabase::GetEpisodesNav(const std::string& strBaseDir, CFileItemList
     videoUrl.AddOption("directorid", idDirector);
 
   Filter filter;
-  bool ret = GetEpisodesByWhere(videoUrl.ToString(), filter, items, false, sortDescription, getDetails);
+  bool ret = GetEpisodesByWhere(videoUrl.ToString(), filter, items, sortDescription, getDetails);
 
   if (idSeason == -1 && idShow != -1)
   { // add any linked movies
@@ -8875,105 +9621,49 @@ bool CVideoDatabase::GetEpisodesNav(const std::string& strBaseDir, CFileItemList
   return ret;
 }
 
-bool CVideoDatabase::GetEpisodesByWhere(const std::string& strBaseDir, const Filter &filter, CFileItemList& items, bool appendFullShowPath /* = true */, const SortDescription &sortDescription /* = SortDescription() */, int getDetails /* = VideoDbDetailsNone */)
+bool CVideoDatabase::GetEpisodesByWhere(
+    const std::string& strBaseDir,
+    const Filter& filter,
+    CFileItemList& items,
+    const SortDescription& sortDescription /* = SortDescription() */,
+    int getDetails /* = VideoDbDetailsNone */)
 {
-  try
-  {
-    if (nullptr == m_pDB)
-      return false;
-    if (nullptr == m_pDS)
-      return false;
-
-    int total = -1;
-
-    std::string strSQL = "select %s from episode_view ";
-    CVideoDbUrl videoUrl;
-    std::string strSQLExtra;
-    Filter extFilter = filter;
-    SortDescription sorting = sortDescription;
-    if (!BuildSQL(strBaseDir, strSQLExtra, extFilter, strSQLExtra, videoUrl, sorting))
-      return false;
-
-    // Apply the limiting directly here if there's no special sorting but limiting
-    if (extFilter.limit.empty() && sorting.sortBy == SortBy::NONE &&
-        (sorting.limitStart > 0 || sorting.limitEnd > 0 ||
-         (sorting.limitStart == 0 && sorting.limitEnd == 0)))
-    {
-      total = GetSingleValueInt(PrepareSQL(strSQL, "COUNT(1)") + strSQLExtra, *m_pDS);
-      strSQLExtra += DatabaseUtils::BuildLimitClause(sorting.limitEnd, sorting.limitStart);
-    }
-
-    strSQL = PrepareSQL(strSQL, !extFilter.fields.empty() ? extFilter.fields.c_str() : "*") + strSQLExtra;
-
-    int iRowsFound = RunQuery(strSQL);
-
-    // store the total value of items as a property
-    if (total < iRowsFound)
-      total = iRowsFound;
-    items.SetProperty("total", total);
-
-    if (iRowsFound <= 0)
-      return iRowsFound == 0;
-
-    DatabaseResults results;
-    results.reserve(iRowsFound);
-    if (!SortUtils::SortFromDataset(sorting, MEDIA::TYPE::EPISODE, *m_pDS, results))
-      return false;
-
-    // get data from returned rows
-    items.Reserve(results.size());
-    CLabelFormatter formatter("%H. %T", "");
-    std::vector<CVideoInfoTag*> listTags;
-    listTags.reserve(results.size());
-
-    const query_data &data = m_pDS->get_result_set().records;
-    for (const auto &i : results)
-    {
-      const auto targetRow = static_cast<unsigned int>(i.at(Field::ROW).asInteger());
-      const dbiplus::sql_record* const record = data.at(targetRow);
-
-      CVideoInfoTag episode = GetDetailsForEpisode(record, getDetails & ~LIST_DETAILS);
-      if (m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
-          g_passwordManager.bMasterUser ||
-          g_passwordManager.IsDatabasePathUnlocked(
-              episode.m_strPath,
-              CMediaSourceSettings::GetInstance().GetSources(MediaSection::VIDEO)))
+  const ListRows rows{
+      [this](const CVideoDbUrl& videoUrl) -> ListRow
       {
-        auto pItem = std::make_shared<CFileItem>(episode);
-        formatter.FormatLabel(pItem.get());
+        const auto formatter{std::make_shared<CLabelFormatter>("%H. %T", "")};
+        return [this, videoUrl, formatter](const dbiplus::sql_record* record, int details,
+                                           CFileItemList& items) -> CVideoInfoTag*
+        {
+          CVideoInfoTag episode = GetDetailsForEpisode(record, details);
+          if (!IsUnlocked(episode.m_strPath))
+            return nullptr;
 
-        int idEpisode = record->at(0).get_asInt();
+          int idEpisode = record->at(0).get_asInt();
 
-        CVideoDbUrl itemUrl = videoUrl;
-        std::string path;
-        if (appendFullShowPath && videoUrl.GetItemType() != MEDIA::CONTENT::EPISODES)
-          path = StringUtils::Format("{}/{}/{}",
-                                     record->at(VIDEODB_DETAILS_EPISODE_TVSHOW_ID).get_asInt(),
-                                     episode.m_iSeason, idEpisode);
-        else
-          path = std::to_string(idEpisode);
-        itemUrl.AppendPath(path);
-        pItem->SetPath(itemUrl.ToString());
-        pItem->SetDynPath(std::move(episode.m_strFileNameAndPath));
+          CVideoDbUrl itemUrl = videoUrl;
+          std::string path;
+          if (videoUrl.GetItemType() != MEDIA::CONTENT::EPISODES)
+            path = StringUtils::Format("{}/{}/{}",
+                                       record->at(VIDEODB_DETAILS_EPISODE_TVSHOW_ID).get_asInt(),
+                                       episode.m_iSeason, idEpisode);
+          else
+            path = std::to_string(idEpisode);
+          itemUrl.AppendPath(path);
+          auto pItem = std::make_shared<CFileItem>(itemUrl.ToString(), episode);
+          formatter->FormatLabel(pItem.get());
+          pItem->SetDynPath(std::move(episode.m_strFileNameAndPath));
 
-        pItem->SetOverlayImage(episode.GetPlayCount() > 0 ? CGUIListItem::ICON_OVERLAY_WATCHED
-                                                          : CGUIListItem::ICON_OVERLAY_UNWATCHED);
-        pItem->SetDateTime(episode.m_firstAired);
-        listTags.push_back(pItem->GetVideoInfoTag());
-        items.Add(std::move(pItem));
-      }
-    }
-    GetDetailsForList(listTags, MEDIA::TYPE::EPISODE, getDetails);
-
-    // cleanup
-    m_pDS->close();
-    return true;
-  }
-  catch (...)
-  {
-    CLog::LogF(LOGERROR, "failed");
-  }
-  return false;
+          pItem->SetOverlayImage(episode.GetPlayCount() > 0 ? CGUIListItem::ICON_OVERLAY_WATCHED
+                                                            : CGUIListItem::ICON_OVERLAY_UNWATCHED);
+          pItem->SetDateTime(episode.m_firstAired);
+          CVideoInfoTag* tag{pItem->GetVideoInfoTag()};
+          items.Add(std::move(pItem));
+          return tag;
+        };
+      }};
+  return ListVideos(MEDIA::TYPE::EPISODE, strBaseDir, filter, items, sortDescription, getDetails,
+                    rows);
 }
 
 bool CVideoDatabase::GetMusicVideosNav(const std::string& strBaseDir, CFileItemList& items, int idGenre, int idYear, int idArtist, int idDirector, int idStudio, int idAlbum, int idTag /* = -1 */, const SortDescription &sortDescription /* = SortDescription() */, int getDetails /* = VideoDbDetailsNone */)
@@ -8998,31 +9688,38 @@ bool CVideoDatabase::GetMusicVideosNav(const std::string& strBaseDir, CFileItemL
     videoUrl.AddOption("albumid", idAlbum);
 
   Filter filter;
-  return GetMusicVideosByWhere(videoUrl.ToString(), filter, items, true, sortDescription, getDetails);
+  return GetMusicVideosByWhere(videoUrl.ToString(), filter, items, sortDescription, getDetails);
 }
 
-bool CVideoDatabase::GetRecentlyAddedMoviesNav(const std::string& strBaseDir, CFileItemList& items, unsigned int limit /* = 0 */, int getDetails /* = VideoDbDetailsNone */)
+bool CVideoDatabase::GetRecentlyAdded(MEDIA::TYPE type,
+                                      CFileItemList& items,
+                                      unsigned int limit /* = 0 */,
+                                      int getDetails /* = VideoDbDetailsNone */,
+                                      const std::string& strBaseDir /* = {} */)
 {
-  Filter filter;
-  filter.order = "dateAdded desc, idMovie desc";
-  filter.limit = PrepareSQL("%u", limit ? limit : CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_iVideoLibraryRecentlyAddedItems);
-  return GetMoviesByWhere(strBaseDir, filter, items, SortDescription(), getDetails);
-}
+  std::string baseDir{strBaseDir};
+  if (baseDir.empty())
+  {
+    switch (type)
+    {
+      case MEDIA::TYPE::MOVIE:
+        baseDir = VIDEO::DB_PATH::RECENTLY_ADDED_MOVIES;
+        break;
+      case MEDIA::TYPE::EPISODE:
+        baseDir = VIDEO::DB_PATH::RECENTLY_ADDED_EPISODES;
+        break;
+      case MEDIA::TYPE::MUSIC_VIDEO:
+        baseDir = VIDEO::DB_PATH::RECENTLY_ADDED_MUSICVIDEOS;
+        break;
+      default:
+        return false;
+    }
+  }
 
-bool CVideoDatabase::GetRecentlyAddedEpisodesNav(const std::string& strBaseDir, CFileItemList& items, unsigned int limit /* = 0 */, int getDetails /* = VideoDbDetailsNone */)
-{
   Filter filter;
-  filter.order = "dateAdded desc, idEpisode desc";
+  filter.order = PrepareSQL("dateAdded desc, %s desc", std::string{IdColumnOf(type)}.c_str());
   filter.limit = PrepareSQL("%u", limit ? limit : CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_iVideoLibraryRecentlyAddedItems);
-  return GetEpisodesByWhere(strBaseDir, filter, items, false, SortDescription(), getDetails);
-}
-
-bool CVideoDatabase::GetRecentlyAddedMusicVideosNav(const std::string& strBaseDir, CFileItemList& items, unsigned int limit /* = 0 */, int getDetails /* = VideoDbDetailsNone */)
-{
-  Filter filter;
-  filter.order = "dateAdded desc, idMVideo desc";
-  filter.limit = PrepareSQL("%u", limit ? limit : CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_iVideoLibraryRecentlyAddedItems);
-  return GetMusicVideosByWhere(strBaseDir, filter, items, true, SortDescription(), getDetails);
+  return GetSortedVideos(type, baseDir, SortDescription(), items, filter, getDetails);
 }
 
 bool CVideoDatabase::GetInProgressTvShowsNav(const std::string& strBaseDir,
@@ -9165,10 +9862,8 @@ bool CVideoDatabase::HasContent(VideoDbContentType type)
     const MEDIA::TYPE mediaType{DatabaseUtils::MediaTypeFromVideoContentType(type)};
     if (IdColumnOf(mediaType).empty())
       return false;
-    m_pDS->query("select count(1) from " + NameOf(mediaType));
-
-    if (!m_pDS->eof())
-      result = (m_pDS->fv(0).get_asInt() > 0);
+    m_pDS->query("SELECT 1 FROM " + NameOf(mediaType) + " LIMIT 1");
+    result = !m_pDS->eof();
 
     m_pDS->close();
   }
@@ -9177,6 +9872,18 @@ bool CVideoDatabase::HasContent(VideoDbContentType type)
     CLog::LogF(LOGERROR, "failed");
   }
   return result;
+}
+
+CVideoDatabase::Totals CVideoDatabase::GetTotals() const
+{
+  return {.movies = GetSingleValueInt("movie_view", "count(1)"),
+          .moviesWatched = GetSingleValueInt("movie_view", "count(playCount)"),
+          .tvShows = GetSingleValueInt("tvshow_view", "count(1)"),
+          .tvShowsWatched = GetSingleValueInt("tvshow_view", "sum(watchedcount = totalcount)"),
+          .episodes = GetSingleValueInt("tvshow_view", "sum(totalcount)"),
+          .episodesWatched = GetSingleValueInt("tvshow_view", "sum(watchedcount)"),
+          .musicVideos = GetSingleValueInt("musicvideo_view", "count(1)"),
+          .musicVideosWatched = GetSingleValueInt("musicvideo_view", "count(playCount)")};
 }
 
 ScraperPtr CVideoDatabase::GetScraperForPath(const std::string& strPath,
@@ -9215,6 +9922,8 @@ ScraperPtr CVideoDatabase::GetScraperForPath(const std::string& strPath,
     AddonPtr addon;
     const bool found =
         CServiceBroker::GetAddonMgr().GetAddon(scraperID, addon, ADDON::OnlyEnabled::CHOICE_YES);
+    if (!found)
+      LogMissingScraper(scraperID);
     auto scraper = found ? std::dynamic_pointer_cast<CScraper>(addon) : nullptr;
 
     if (scraper)
@@ -9279,7 +9988,6 @@ ScraperPtr CVideoDatabase::GetScraperForPath(const std::string& strPath,
       content = TranslateContent(strcontent);
 
       //FIXME paths stored should not have empty strContent
-      //assert(content != ContentType::CONTENT_NONE);
       std::string scraperID = m_pDS->fv("path.strScraper").get_asString();
 
       if (!scraperID.empty())
@@ -9343,8 +10051,10 @@ ScraperPtr CVideoDatabase::GetScraperForPath(const std::string& strPath,
               settings.recurse = m_pDS->fv("path.scanRecursive").get_asInt();
               settings.noupdate = m_pDS->fv("path.noUpdate").get_asBool();
               settings.exclude = false;
-              break;
             }
+            // The first folder up with content decides, as the path's own row does. Without its
+            // scraper there is none, rather than one set further up for other folders.
+            break;
           }
         }
         strPath1 = strParent;
@@ -9495,9 +10205,9 @@ void CVideoDatabase::GetMovieGenresByName(const std::string& strSearch, CFileIte
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      pItem->SetPath(VIDEO::DB_PATH::MOVIE_GENRES + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::MOVIE_GENRES + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9539,9 +10249,9 @@ void CVideoDatabase::GetMovieCountriesByName(const std::string& strSearch, CFile
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      pItem->SetPath(VIDEO::DB_PATH::MOVIE_GENRES + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::MOVIE_GENRES + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9583,9 +10293,9 @@ void CVideoDatabase::GetTvShowGenresByName(const std::string& strSearch, CFileIt
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      pItem->SetPath(VIDEO::DB_PATH::TVSHOW_GENRES + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::TVSHOW_GENRES + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9627,9 +10337,9 @@ void CVideoDatabase::GetMovieActorsByName(const std::string& strSearch, CFileIte
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      pItem->SetPath(VIDEO::DB_PATH::MOVIE_ACTORS + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::MOVIE_ACTORS + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9671,9 +10381,9 @@ void CVideoDatabase::GetTvShowsActorsByName(const std::string& strSearch, CFileI
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      pItem->SetPath(VIDEO::DB_PATH::TVSHOW_ACTORS + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::TVSHOW_ACTORS + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9718,9 +10428,9 @@ void CVideoDatabase::GetMusicVideoArtistsByName(const std::string& strSearch, CF
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      pItem->SetPath(VIDEO::DB_PATH::MUSICVIDEO_ARTISTS + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::MUSICVIDEO_ARTISTS + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9762,9 +10472,9 @@ void CVideoDatabase::GetMusicVideoGenresByName(const std::string& strSearch, CFi
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      pItem->SetPath(VIDEO::DB_PATH::MUSICVIDEO_GENRES + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::MUSICVIDEO_GENRES + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9821,9 +10531,9 @@ void CVideoDatabase::GetMusicVideoAlbumsByName(const std::string& strSearch, CFi
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(0).get_asString());
       std::string strDir = std::to_string(m_pDS->fv(1).get_asInt());
-      pItem->SetPath(VIDEO::DB_PATH::MUSICVIDEO_TITLES + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::MUSICVIDEO_TITLES + strDir,
+                                               m_pDS->fv(0).get_asString());
       pItem->SetFolder(false);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9865,12 +10575,12 @@ void CVideoDatabase::GetMusicVideosByAlbum(const std::string& strSearch, CFileIt
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString() + " - " +
-                                               m_pDS->fv(2).get_asString());
       std::string strDir =
           StringUtils::Format("3/2/{}", m_pDS->fv("musicvideo.idMVideo").get_asInt());
 
-      pItem->SetPath(VIDEO::DB_PATH::ROOT + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::ROOT + strDir,
+                                               m_pDS->fv(1).get_asString() + " - " +
+                                                   m_pDS->fv(2).get_asString());
       pItem->SetFolder(false);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -9883,109 +10593,56 @@ void CVideoDatabase::GetMusicVideosByAlbum(const std::string& strSearch, CFileIt
   }
 }
 
-bool CVideoDatabase::GetMusicVideosByWhere(const std::string &baseDir, const Filter &filter, CFileItemList &items, bool checkLocks /*= true*/, const SortDescription &sortDescription /* = SortDescription() */, int getDetails /* = VideoDbDetailsNone */)
+bool CVideoDatabase::GetMusicVideosByWhere(
+    const std::string& baseDir,
+    const Filter& filter,
+    CFileItemList& items,
+    const SortDescription& sortDescription /* = SortDescription() */,
+    int getDetails /* = VideoDbDetailsNone */)
 {
-  try
-  {
-
-    if (nullptr == m_pDB)
-      return false;
-    if (nullptr == m_pDS)
-      return false;
-
-    int total = -1;
-
-    std::string strSQL = "select %s from musicvideo_view ";
-    CVideoDbUrl videoUrl;
-    if (!videoUrl.FromString(baseDir))
-      return false;
-
-    std::string strSQLExtra;
-    const CUrlOptions::UrlOptions& options = videoUrl.GetOptions();
-    std::string strArtist;
-    int idArtist = -1;
-    // If we have an artistid then get the artist name and use that to fix up the path displayed in
-    // the GUI (musicvideos/artist-name instead of musicvideos/artistid)
-    auto option = options.find("artistid");
-    if (option != options.end())
-    {
-      idArtist = static_cast<int>(option->second.asInteger());
-      strArtist = GetSingleValue(
-                      PrepareSQL("SELECT name FROM actor where actor_id = '%i'", idArtist), *m_pDS)
-                      .c_str();
-    }
-    Filter extFilter = filter;
-    SortDescription sorting = sortDescription;
-    if (!BuildSQL(baseDir, strSQLExtra, extFilter, strSQLExtra, videoUrl, sorting))
-      return false;
-
-    // Apply the limiting directly here if there's no special sorting but limiting
-    if (extFilter.limit.empty() && sorting.sortBy == SortBy::NONE &&
-        (sorting.limitStart > 0 || sorting.limitEnd > 0 ||
-         (sorting.limitStart == 0 && sorting.limitEnd == 0)))
-    {
-      total = GetSingleValueInt(PrepareSQL(strSQL, "COUNT(1)") + strSQLExtra, *m_pDS);
-      strSQLExtra += DatabaseUtils::BuildLimitClause(sorting.limitEnd, sorting.limitStart);
-    }
-
-    strSQL = PrepareSQL(strSQL, !extFilter.fields.empty() ? extFilter.fields.c_str() : "*") + strSQLExtra;
-
-    int iRowsFound = RunQuery(strSQL);
-
-    // store the total value of items as a property
-    if (total < iRowsFound)
-      total = iRowsFound;
-    items.SetProperty("total", total);
-
-    if (iRowsFound <= 0)
-      return iRowsFound == 0;
-
-    DatabaseResults results;
-    results.reserve(iRowsFound);
-    if (!SortUtils::SortFromDataset(sorting, MEDIA::TYPE::MUSIC_VIDEO, *m_pDS, results))
-      return false;
-
-    // get data from returned rows
-    items.Reserve(results.size());
-    // get songs from returned subtable
-    const query_data &data = m_pDS->get_result_set().records;
-    for (const auto &i : results)
-    {
-      const auto targetRow = static_cast<unsigned int>(i.at(Field::ROW).asInteger());
-      const dbiplus::sql_record* const record = data.at(targetRow);
-
-      CVideoInfoTag musicvideo = GetDetailsForMusicVideo(record, getDetails);
-      if (!checkLocks || m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
-          g_passwordManager.bMasterUser ||
-          g_passwordManager.IsDatabasePathUnlocked(
-              musicvideo.m_strPath,
-              CMediaSourceSettings::GetInstance().GetSources(MediaSection::VIDEO)))
+  const ListRows rows{
+      [this](const CVideoDbUrl& videoUrl) -> ListRow
       {
-        auto item = std::make_shared<CFileItem>(musicvideo);
+        const CUrlOptions::UrlOptions& options = videoUrl.GetOptions();
+        std::string strArtist;
+        // If we have an artistid then get the artist name and use that to fix up the path displayed
+        // in the GUI (musicvideos/artist-name instead of musicvideos/artistid)
+        auto option = options.find("artistid");
+        if (option != options.end())
+        {
+          const int idArtist{static_cast<int>(option->second.asInteger())};
+          strArtist =
+              GetSingleValue(PrepareSQL("SELECT name FROM actor where actor_id = '%i'", idArtist),
+                             *m_pDS)
+                  .c_str();
+        }
 
-        CVideoDbUrl itemUrl = videoUrl;
-        std::string path = std::to_string(record->at(0).get_asInt());
-        itemUrl.AppendPath(path);
-        item->SetPath(itemUrl.ToString());
-        item->SetDynPath(std::move(musicvideo.m_strFileNameAndPath));
+        return [this, videoUrl, strArtist](const dbiplus::sql_record* record, int details,
+                                           CFileItemList& items) -> CVideoInfoTag*
+        {
+          if (!strArtist.empty() && !items.HasProperty(ITEM::PROPERTY::CUSTOM_TITLE))
+            items.SetProperty(ITEM::PROPERTY::CUSTOM_TITLE, strArtist);
 
-        item->SetOverlayImage(musicvideo.GetPlayCount() > 0 ? CGUIListItem::ICON_OVERLAY_WATCHED
-                                                            : CGUIListItem::ICON_OVERLAY_UNWATCHED);
-        items.Add(std::move(item));
-      }
-    }
+          CVideoInfoTag musicvideo = GetDetailsForMusicVideo(record, details);
+          if (!IsUnlocked(musicvideo.m_strPath))
+            return nullptr;
 
-    // cleanup
-    m_pDS->close();
-    if (!strArtist.empty())
-      items.SetProperty(ITEM::PROPERTY::CUSTOM_TITLE, strArtist);
-    return true;
-  }
-  catch (...)
-  {
-    CLog::LogF(LOGERROR, "failed");
-  }
-  return false;
+          CVideoDbUrl itemUrl = videoUrl;
+          std::string path = std::to_string(record->at(0).get_asInt());
+          itemUrl.AppendPath(path);
+          auto item = std::make_shared<CFileItem>(itemUrl.ToString(), musicvideo);
+          item->SetDynPath(std::move(musicvideo.m_strFileNameAndPath));
+
+          item->SetOverlayImage(musicvideo.GetPlayCount() > 0
+                                    ? CGUIListItem::ICON_OVERLAY_WATCHED
+                                    : CGUIListItem::ICON_OVERLAY_UNWATCHED);
+          CVideoInfoTag* tag{item->GetVideoInfoTag()};
+          items.Add(std::move(item));
+          return tag;
+        };
+      }};
+  return ListVideos(MEDIA::TYPE::MUSIC_VIDEO, baseDir, filter, items, sortDescription, getDetails,
+                    rows);
 }
 
 unsigned int CVideoDatabase::GetRandomMusicVideoIDs(const std::string& strWhere, std::vector<std::pair<int,int> > &songIDs)
@@ -10129,13 +10786,12 @@ void CVideoDatabase::GetMoviesByName(const std::string& strSearch, CFileItemList
       std::string label = title;
       if (!titleMatched && !originalTitle.empty())
         label = StringUtils::Format("{} ({})", title, originalTitle);
-      auto pItem = std::make_shared<CFileItem>(label);
       std::string path;
       if (setId <= 0 || !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOLIBRARY_GROUPMOVIESETS))
         path = StringUtils::Format("{}{}", VIDEO::DB_PATH::MOVIE_TITLES, movieId);
       else
         path = StringUtils::Format("{}{}/{}", VIDEO::DB_PATH::MOVIE_SETS, setId, movieId);
-      pItem->SetPath(std::move(path));
+      auto pItem = std::make_shared<CFileItem>(path, label);
       pItem->SetFolder(false);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -10177,11 +10833,11 @@ void CVideoDatabase::GetTvShowsByName(const std::string& strSearch, CFileItemLis
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir =
           StringUtils::Format("tvshows/titles/{}/", m_pDS->fv("tvshow.idShow").get_asInt());
 
-      pItem->SetPath(VIDEO::DB_PATH::ROOT + strDir);
+      auto pItem =
+          std::make_shared<CFileItem>(VIDEO::DB_PATH::ROOT + strDir, m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       pItem->GetVideoInfoTag()->m_iDbId = m_pDS->fv("tvshow.idShow").get_asInt();
       items.Add(std::move(pItem));
@@ -10224,12 +10880,11 @@ void CVideoDatabase::GetEpisodesByName(const std::string& strSearch, CFileItemLi
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString() + " (" +
-                                               m_pDS->fv(4).get_asString() + ")");
       std::string path = StringUtils::Format("{}{}/{}/{}", VIDEO::DB_PATH::TVSHOW_TITLES,
                                              m_pDS->fv("episode.idShow").get_asInt(),
                                              m_pDS->fv(2).get_asInt(), m_pDS->fv(0).get_asInt());
-      pItem->SetPath(std::move(path));
+      auto pItem = std::make_shared<CFileItem>(path, m_pDS->fv(1).get_asString() + " (" +
+                                                         m_pDS->fv(4).get_asString() + ")");
       pItem->SetFolder(false);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -10244,10 +10899,6 @@ void CVideoDatabase::GetEpisodesByName(const std::string& strSearch, CFileItemLi
 
 void CVideoDatabase::GetMusicVideosByName(const std::string& strSearch, CFileItemList& items)
 {
-// Alternative searching - not quite as fast though due to
-// retrieving all information
-//  Filter filter(PrepareSQL("c%02d like '%s%%' or c%02d like '%% %s%%'", VIDEODB_ID_MUSICVIDEO_TITLE, strSearch.c_str(), VIDEODB_ID_MUSICVIDEO_TITLE, strSearch.c_str()));
-//  GetMusicVideosByWhere("videodb://musicvideos/titles/", filter, items);
   std::string strSQL;
 
   try
@@ -10275,11 +10926,11 @@ void CVideoDatabase::GetMusicVideosByName(const std::string& strSearch, CFileIte
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string strDir =
           StringUtils::Format("3/2/{}", m_pDS->fv("musicvideo.idMVideo").get_asInt());
 
-      pItem->SetPath(VIDEO::DB_PATH::ROOT + strDir);
+      auto pItem =
+          std::make_shared<CFileItem>(VIDEO::DB_PATH::ROOT + strDir, m_pDS->fv(1).get_asString());
       pItem->SetFolder(false);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -10322,13 +10973,6 @@ std::string CVideoDatabase::GetPlotByShowId(int idShow)
 
 void CVideoDatabase::GetEpisodesByPlot(const std::string& strSearch, CFileItemList& items)
 {
-// Alternative searching - not quite as fast though due to
-// retrieving all information
-//  Filter filter;
-//  filter.where = PrepareSQL("c%02d like '%s%%' or c%02d like '%% %s%%'", VIDEODB_ID_EPISODE_PLOT, strSearch.c_str(), VIDEODB_ID_EPISODE_PLOT, strSearch.c_str());
-//  filter.where += PrepareSQL("or c%02d like '%s%%' or c%02d like '%% %s%%'", VIDEODB_ID_EPISODE_TITLE, strSearch.c_str(), VIDEODB_ID_EPISODE_TITLE, strSearch.c_str());
-//  GetEpisodesByWhere("videodb://tvshows/titles/", filter, items);
-//  return;
   std::string strSQL;
 
   try
@@ -10356,12 +11000,11 @@ void CVideoDatabase::GetEpisodesByPlot(const std::string& strSearch, CFileItemLi
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString() + " (" +
-                                               m_pDS->fv(4).get_asString() + ")");
       std::string path = StringUtils::Format("{}{}/{}/{}", VIDEO::DB_PATH::TVSHOW_TITLES,
                                              m_pDS->fv("episode.idShow").get_asInt(),
                                              m_pDS->fv(2).get_asInt(), m_pDS->fv(0).get_asInt());
-      pItem->SetPath(std::move(path));
+      auto pItem = std::make_shared<CFileItem>(path, m_pDS->fv(1).get_asString() + " (" +
+                                                         m_pDS->fv(4).get_asString() + ")");
       pItem->SetFolder(false);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -10404,10 +11047,9 @@ void CVideoDatabase::GetMoviesByPlot(const std::string& strSearch, CFileItemList
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
       std::string path =
           StringUtils::Format("{}{}", VIDEO::DB_PATH::MOVIE_TITLES, m_pDS->fv(0).get_asInt());
-      pItem->SetPath(std::move(path));
+      auto pItem = std::make_shared<CFileItem>(path, m_pDS->fv(1).get_asString());
       pItem->SetFolder(false);
 
       items.Add(std::move(pItem));
@@ -10453,9 +11095,9 @@ void CVideoDatabase::GetMovieDirectorsByName(const std::string& strSearch, CFile
         }
 
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
 
-      pItem->SetPath(VIDEO::DB_PATH::MOVIE_DIRECTORS + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::MOVIE_DIRECTORS + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -10498,11 +11140,10 @@ void CVideoDatabase::GetTvShowsDirectorsByName(const std::string& strSearch, CFi
           continue;
         }
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
-
       // TV shows have no directors node, so the director's shows are their titles filtered
-      pItem->SetPath(
-          StringUtils::Format("videodb://tvshows/titles/?directorid={}", m_pDS->fv(0).get_asInt()));
+      auto pItem = std::make_shared<CFileItem>(
+          StringUtils::Format("videodb://tvshows/titles/?directorid={}", m_pDS->fv(0).get_asInt()),
+          m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -10546,9 +11187,9 @@ void CVideoDatabase::GetMusicVideoDirectorsByName(const std::string& strSearch, 
         }
 
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(1).get_asString());
 
-      pItem->SetPath(VIDEO::DB_PATH::MUSICVIDEO_ALBUMS + strDir);
+      auto pItem = std::make_shared<CFileItem>(VIDEO::DB_PATH::MUSICVIDEO_DIRECTORS + strDir,
+                                               m_pDS->fv(1).get_asString());
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
       m_pDS->next();
@@ -10616,8 +11257,7 @@ void CVideoDatabase::GetMovieExtrasByName(const std::string& name, CFileItemList
       std::string path = StringUtils::Format("{}{}/{}/{}", VIDEO::DB_PATH::MOVIE_TITLES, movieId,
                                              VideoAssetType::EXTRA, fileId);
 
-      auto pItem = std::make_shared<CFileItem>(m_pDS->fv(idxName).get_asString());
-      pItem->SetPath(std::move(path));
+      auto pItem = std::make_shared<CFileItem>(path, m_pDS->fv(idxName).get_asString());
       // The path ends in a file id, not a movie id, so the extra is played from its file
       std::string file;
       ConstructPath(file, m_pDS->fv(idxPath).get_asString(), m_pDS->fv(idxFileName).get_asString());
@@ -10651,8 +11291,8 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
 
     auto start = std::chrono::steady_clock::now();
     CLog::Log(LOGINFO, "Starting videodatabase cleanup ..");
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
-                                                       "OnCleanStarted");
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanStarted{}});
 
     if (handle)
     {
@@ -10787,8 +11427,8 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
             progress->Close();
             m_pDS2->close();
             RollbackTransaction();
-            CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
-                                                               "OnCleanFinished");
+            CServiceBroker::GetAnnouncementManager()->Announce(
+                ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanFinished{}});
             return;
           }
         }
@@ -11385,7 +12025,8 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
   if (progress)
     progress->Close();
 
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnCleanFinished");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanFinished{}});
 }
 
 std::vector<int> CVideoDatabase::CleanMediaType(MEDIA::TYPE mediaType,
@@ -11722,16 +12363,15 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
     int current = 0;
 
     // create our xml document
-    CXBMCTinyXML xmlDoc;
-    TiXmlDeclaration decl("1.0", "UTF-8", "yes");
-    xmlDoc.InsertEndChild(decl);
-    TiXmlNode* pMain = nullptr;
+    constexpr const char* declaration{R"(xml version="1.0" encoding="UTF-8" standalone="yes")"};
+    CXBMCTinyXML2 xmlDoc;
+    xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
+    tinyxml2::XMLNode* pMain = nullptr;
     if (!singleFile)
       pMain = &xmlDoc;
     else
     {
-      TiXmlElement xmlMainElement("videodb");
-      pMain = xmlDoc.InsertEndChild(xmlMainElement);
+      pMain = xmlDoc.InsertEndChild(xmlDoc.NewElement("videodb"));
       XMLUtils::SetInt(pMain,"version", GetExportVersion());
     }
 
@@ -11799,8 +12439,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
       bool multiMovie{false};
       if (!singleFile && fileHashMap[versions[order[current]].hash] > 1)
       {
-        TiXmlElement xmlMainElement("movies");
-        pMain = xmlDoc.InsertEndChild(xmlMainElement);
+        pMain = xmlDoc.InsertEndChild(xmlDoc.NewElement("movies"));
         multiMovie = true;
         CLog::Log(LOGDEBUG, "Exporting multiple movies for file {}", versions[order[current]].path);
       }
@@ -11825,28 +12464,31 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
                            artwork) &&
             !artwork.empty() && singleFile)
         {
-          TiXmlElement additionalNode("art");
+          CXBMCTinyXML2 additionalDoc;
+          tinyxml2::XMLElement* additionalNode = additionalDoc.NewElement("art");
           for (const auto& [type, url] : artwork)
-            XMLUtils::SetString(&additionalNode, type.c_str(), url);
-          movie.Save(pMain, "movie", true, &additionalNode);
+            XMLUtils::SetString(additionalNode, type.c_str(), url);
+          movie.Save(pMain, VIDEO::NFO_ROOT::MOVIE, true, additionalNode);
         }
         else if (!singleFile && URIUtils::IsStack(movie.m_strFileNameAndPath))
         {
           // Separate nfos have no paths and <playlist> holds one, so record each part's playlist
-          TiXmlElement stackNode("stack");
+          CXBMCTinyXML2 stackDoc;
+          tinyxml2::XMLElement* stackNode = stackDoc.NewElement("stack");
           const std::vector<XFILE::StackPartPlaylist> parts{
               XFILE::CStackDirectory::GetRelativePartPlaylists(movie.m_strFileNameAndPath)};
           for (const auto& [file, playlist] : parts)
           {
-            TiXmlElement part("part");
-            XMLUtils::SetString(&part, "file", file);
-            XMLUtils::SetInt(&part, "playlist", playlist);
-            stackNode.InsertEndChild(part);
+            tinyxml2::XMLElement* part = stackDoc.NewElement("part");
+            XMLUtils::SetString(part, "file", file);
+            XMLUtils::SetInt(part, "playlist", playlist);
+            stackNode->InsertEndChild(part);
           }
-          movie.Save(pMain, "movie", singleFile, parts.empty() ? nullptr : &stackNode);
+          movie.Save(pMain, VIDEO::NFO_ROOT::MOVIE, singleFile,
+                     parts.empty() ? nullptr : stackNode);
         }
         else
-          movie.Save(pMain, "movie", singleFile);
+          movie.Save(pMain, VIDEO::NFO_ROOT::MOVIE, singleFile);
 
         // A resolved bluray:// playlist cannot be demuxed for its duration
         if (std::vector<std::chrono::milliseconds> times;
@@ -11856,7 +12498,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
           std::vector<std::string> ends;
           for (const auto time : times)
             ends.emplace_back(std::to_string(time.count()));
-          XMLUtils::SetString(pMain->LastChild("movie"), "stacktimes",
+          XMLUtils::SetString(pMain->LastChildElement("movie"), "stacktimes",
                               StringUtils::Join(ends, ","));
         }
 
@@ -11912,7 +12554,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
             std::string strFileName(movie.m_strTitle);
             if (movie.HasYear())
               strFileName += StringUtils::Format("_{}", movie.GetYear());
-            item.SetPath(GetSafeFile(moviesDir, strFileName) + ".avi");
+            item = CFileItem{item, GetSafeFile(moviesDir, strFileName) + ".avi"};
           }
           else if (multiMovie && URIUtils::IsBlurayPath(item.GetDynPath()) &&
                    (!isDefault || movie.HasVideoVersions()))
@@ -11964,8 +12606,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
           }
         }
         xmlDoc.Clear();
-        TiXmlDeclaration decl1("1.0", "UTF-8", "yes");
-        xmlDoc.InsertEndChild(decl1);
+        xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
         pMain = &xmlDoc;
       }
     }
@@ -12039,8 +12680,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
           if (!singleFile)
           {
             xmlDoc.Clear();
-            TiXmlDeclaration decl1("1.0", "UTF-8", "yes");
-            xmlDoc.InsertEndChild(decl1);
+            xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
           }
 
           // Write images to MSIF
@@ -12083,13 +12723,14 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
       KODI::ART::Artwork artwork;
       if (GetArtForItem(movie.m_iDbId, movie.m_type, artwork) && !artwork.empty() && singleFile)
       {
-        TiXmlElement additionalNode("art");
+        CXBMCTinyXML2 additionalDoc;
+        tinyxml2::XMLElement* additionalNode = additionalDoc.NewElement("art");
         for (const auto& [type, url] : artwork)
-          XMLUtils::SetString(&additionalNode, type.c_str(), url);
-        movie.Save(pMain, "musicvideo", true, &additionalNode);
+          XMLUtils::SetString(additionalNode, type.c_str(), url);
+        movie.Save(pMain, VIDEO::NFO_ROOT::MUSIC_VIDEO, true, additionalNode);
       }
       else
-        movie.Save(pMain, "musicvideo", singleFile);
+        movie.Save(pMain, VIDEO::NFO_ROOT::MUSIC_VIDEO, singleFile);
 
       // reset old skip state
       bool bSkip = false;
@@ -12140,8 +12781,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
       if (!singleFile)
       {
         xmlDoc.Clear();
-        TiXmlDeclaration decl2("1.0", "UTF-8", "yes");
-        xmlDoc.InsertEndChild(decl2);
+        xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
       }
       if (images && !bSkip)
       {
@@ -12150,7 +12790,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
           std::string strFileName(StringUtils::Join(movie.m_artist, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator) + "." + movie.m_strTitle);
           if (movie.HasYear())
             strFileName += StringUtils::Format("_{}", movie.GetYear());
-          item.SetPath(GetSafeFile(musicvideosDir, strFileName) + ".avi");
+          item = CFileItem{item, GetSafeFile(musicvideosDir, strFileName) + ".avi"};
         }
         for (const auto& [type, url] : artwork)
         {
@@ -12185,18 +12825,19 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
       KODI::ART::Artwork artwork;
       if (GetArtForItem(tvshow.m_iDbId, tvshow.m_type, artwork) && !artwork.empty() && singleFile)
       {
-        TiXmlElement additionalNode("art");
+        CXBMCTinyXML2 additionalDoc;
+        tinyxml2::XMLElement* additionalNode = additionalDoc.NewElement("art");
         for (const auto& [type, url] : artwork)
-          XMLUtils::SetString(&additionalNode, type.c_str(), url);
+          XMLUtils::SetString(additionalNode, type.c_str(), url);
         for (const auto& [seasonNumber, art] : seasonArt)
         {
-          TiXmlElement seasonNode("season");
-          seasonNode.SetAttribute("num", seasonNumber);
+          tinyxml2::XMLElement* seasonNode = additionalDoc.NewElement("season");
+          seasonNode->SetAttribute("num", seasonNumber);
           for (const auto& [type, url] : art)
-            XMLUtils::SetString(&seasonNode, type.c_str(), url);
-          additionalNode.InsertEndChild(seasonNode);
+            XMLUtils::SetString(seasonNode, type.c_str(), url);
+          additionalNode->InsertEndChild(seasonNode);
         }
-        tvshow.Save(pMain, "tvshow", true, &additionalNode);
+        tvshow.Save(pMain, "tvshow", true, additionalNode);
       }
       else
         tvshow.Save(pMain, "tvshow", singleFile);
@@ -12252,14 +12893,13 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
       if (!singleFile)
       {
         xmlDoc.Clear();
-        TiXmlDeclaration decl2("1.0", "UTF-8", "yes");
-        xmlDoc.InsertEndChild(decl2);
+        xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
       }
       std::string tvshowDir;
       if (images && !bSkip)
       {
         if (singleFile)
-          item.SetPath(GetSafeFile(tvshowsDir, tvshow.m_strTitle));
+          item = CFileItem{item, GetSafeFile(tvshowsDir, tvshow.m_strTitle)};
 
         for (const auto& [type, url] : artwork)
         {
@@ -12332,7 +12972,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
         {
           // Separate files
           // Save details in XML
-          episode.Save(pMain, "episodedetails", singleFile);
+          episode.Save(pMain, VIDEO::NFO_ROOT::EPISODE, singleFile);
 
           std::string nfoFile;
           if (const bool multipleEpisodes{
@@ -12376,8 +13016,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
 
           // Reset XML for next episode
           xmlDoc.Clear();
-          TiXmlDeclaration decl2("1.0", "UTF-8", "yes");
-          xmlDoc.InsertEndChild(decl2);
+          xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
         }
         else
         {
@@ -12385,18 +13024,19 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
           // Include art (if present) in XML and save
           if (!episodeArtwork.empty())
           {
-            TiXmlElement additionalNode("art");
+            CXBMCTinyXML2 additionalDoc;
+            tinyxml2::XMLElement* additionalNode = additionalDoc.NewElement("art");
             for (const auto& [artType, artPath] : episodeArtwork)
-              XMLUtils::SetString(&additionalNode, artType.c_str(), artPath);
-            episode.Save(pMain->LastChild(), "episodedetails", true, &additionalNode);
+              XMLUtils::SetString(additionalNode, artType.c_str(), artPath);
+            episode.Save(pMain->LastChild(), VIDEO::NFO_ROOT::EPISODE, true, additionalNode);
           }
           else
-            episode.Save(pMain->LastChild(), "episodedetails", singleFile);
+            episode.Save(pMain->LastChild(), VIDEO::NFO_ROOT::EPISODE, singleFile);
 
           // Arbitrary name for art
           const std::string epName{
               StringUtils::Format("s{:02}e{:02}.avi", episode.m_iSeason, episode.m_iEpisode)};
-          fileItem.SetPath(URIUtils::AddFileToFolder(showDir, epName));
+          fileItem = CFileItem{fileItem, URIUtils::AddFileToFolder(showDir, epName)};
         }
 
         // Write art/actor images
@@ -12425,8 +13065,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
       // now dump path info
       std::set<std::string, std::less<>> paths;
       GetPaths(paths);
-      TiXmlElement xmlPathElement("paths");
-      TiXmlNode *pPaths = pMain->InsertEndChild(xmlPathElement);
+      tinyxml2::XMLNode* pPaths = pMain->InsertEndChild(xmlDoc.NewElement("paths"));
       for (const auto &i : paths)
       {
         bool foundDirectly = false;
@@ -12434,8 +13073,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
         ScraperPtr info = GetScraperForPath(i, settings, foundDirectly);
         if (info && foundDirectly)
         {
-          TiXmlElement xmlPathElement2("path");
-          TiXmlNode *pPath = pPaths->InsertEndChild(xmlPathElement2);
+          tinyxml2::XMLNode* pPath = pPaths->InsertEndChild(xmlDoc.NewElement("path"));
           XMLUtils::SetString(pPath,"url", i);
           XMLUtils::SetInt(pPath,"scanrecursive", settings.recurse);
           XMLUtils::SetBoolean(pPath,"usefoldernames", settings.parent_name);
@@ -12445,19 +13083,19 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
       }
       xmlDoc.SaveFile(xmlFile);
     }
-    CVariant data;
+    ANNOUNCEMENT::EVENT::LIBRARY::Export exported;
 
     CLog::LogF(LOGDEBUG, "... Finished");
 
     if (singleFile)
     {
-      data["root"] = exportRoot;
-      data["file"] = xmlFile;
+      exported.root = exportRoot;
+      exported.file = xmlFile;
       if (iFailCount > 0)
-        data["failcount"] = iFailCount;
+        exported.failCount = iFailCount;
     }
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnExport",
-                                                       data);
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::VideoLibraryEvent{std::move(exported)});
   }
   catch (...)
   {
@@ -12657,10 +13295,12 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
         AddonPtr addon;
         std::string id;
         XMLUtils::GetString(pathElem, "scraperpath", id);
+        ScraperPtr scraper;
         if (CServiceBroker::GetAddonMgr().GetAddon(id, addon, ADDON::OnlyEnabled::CHOICE_YES))
+          scraper = std::dynamic_pointer_cast<CScraper>(addon);
+        if (scraper)
         {
           SScanSettings settings;
-          ScraperPtr scraper = std::dynamic_pointer_cast<CScraper>(addon);
           // FIXME: scraper settings are not exported?
           scraper->SetPathSettings(TranslateContent(content), "");
           XMLUtils::GetInt(pathElem, "scanrecursive", settings.recurse);
@@ -12691,8 +13331,7 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
         std::string filename = info.m_strTitle;
         if (info.HasYear())
           filename += StringUtils::Format("_{}", info.GetYear());
-        CFileItem artItem(item);
-        artItem.SetPath(GetSafeFile(moviesDir, filename) + ".avi");
+        CFileItem artItem{item, GetSafeFile(moviesDir, filename) + ".avi"};
         scanner.GetArtwork(&artItem, ContentType::MOVIES, useFolders, true, actorsDir, useRemoteArt,
                            &item);
         CopyArt(artItem, item);
@@ -12805,8 +13444,7 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
         std::string filename = StringUtils::Join(info.m_artist, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator) + "." + info.m_strTitle;
         if (info.HasYear())
           filename += StringUtils::Format("_{}", info.GetYear());
-        CFileItem artItem(item);
-        artItem.SetPath(GetSafeFile(musicvideosDir, filename) + ".avi");
+        CFileItem artItem{item, GetSafeFile(musicvideosDir, filename) + ".avi"};
         scanner.GetArtwork(&artItem, ContentType::MUSICVIDEOS, useFolders, true, actorsDir,
                            useRemoteArt, &item);
         CopyArt(artItem, item);
@@ -12826,10 +13464,9 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
         DeleteTvShow(info.m_strPath);
         CFileItem showItem(info);
         bool useFolders = info.m_basePath.empty() ? LookupByFolders(showItem.GetPath(), true) : false;
-        CFileItem artItem(showItem);
         std::string artPath(GetSafeFile(tvshowsDir, info.m_strTitle));
         URIUtils::AddSlashAtEnd(artPath);
-        artItem.SetPath(artPath);
+        CFileItem artItem{showItem, artPath};
         scanner.GetArtwork(&artItem, ContentType::TVSHOWS, useFolders, true, actorsDir,
                            useRemoteArt, &showItem);
         CopyArt(artItem, showItem);
@@ -12851,7 +13488,7 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
         }
         current++;
         // now load the episodes
-        TiXmlElement *episode = movie->FirstChildElement("episodedetails");
+        TiXmlElement* episode = movie->FirstChildElement(VIDEO::NFO_ROOT::EPISODE);
         while (episode)
         {
           // no need to delete the episode info, due to the above deletion
@@ -12860,15 +13497,14 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
           CFileItem item(info2);
           const std::string filename =
               StringUtils::Format("s{:02}e{:02}.avi", info2.m_iSeason, info2.m_iEpisode);
-          CFileItem artItem2(item);
-          artItem2.SetPath(GetSafeFile(artPath, filename));
+          CFileItem artItem2{item, GetSafeFile(artPath, filename)};
           scanner.GetArtwork(&artItem2, ContentType::TVSHOWS, useFolders, true, actorsDir,
                              useRemoteArt, &item);
           CopyArt(artItem2, item);
           CopyActorThumbs(artItem2, item);
           scanner.AddVideo(&item, nullptr, false, false, showItem.GetVideoInfoTag(), true,
                            ContentType::TVSHOWS);
-          episode = episode->NextSiblingElement("episodedetails");
+          episode = episode->NextSiblingElement(VIDEO::NFO_ROOT::EPISODE);
         }
       }
       else if (StringUtils::StartsWithNoCase(movie->Value(), NameOf(MEDIA::TYPE::VIDEO_COLLECTION)))
@@ -13078,12 +13714,8 @@ std::string CVideoDatabase::GetSafeFile(const std::string &dir, const std::strin
 
 void CVideoDatabase::AnnounceRemove(MEDIA::TYPE content, int id, bool scanning /* = false */)
 {
-  CVariant data;
-  data["type"] = NameOf(content);
-  data["id"] = id;
-  if (scanning)
-    data["transaction"] = true;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnRemove", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Remove{content, id, scanning}});
 }
 
 void CVideoDatabase::AnnounceUpdate(MEDIA::TYPE content, int id)
@@ -13093,10 +13725,22 @@ void CVideoDatabase::AnnounceUpdate(MEDIA::TYPE content, int id)
 
 void CVideoDatabase::AnnounceUpdate(const std::string& mediaType, int id)
 {
-  CVariant data;
-  data["type"] = mediaType;
-  data["id"] = id;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnUpdate", data);
+  const MEDIA::TYPE type{MEDIA::MediaTypeOf(mediaType)};
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Update{
+          .type = type,
+          .otherType = type == MEDIA::TYPE::NONE ? mediaType : std::string{},
+          .id = id}});
+}
+
+void CVideoDatabase::AnnounceItemChanged(MEDIA::TYPE type, int id)
+{
+  if (!m_announceUpdates)
+    return;
+
+  // Widgets reload on the announcement
+  CUtil::DeleteVideoDatabaseDirectoryCache();
+  AnnounceUpdate(type, id);
 }
 
 bool CVideoDatabase::GetItemsForPath(const std::string& content,
@@ -13137,8 +13781,7 @@ bool CVideoDatabase::GetItemsForPath(const std::string& content,
   else if (content == MEDIA::CONTENT::EPISODES)
   {
     Filter filter(PrepareSQL("c%02d=%d", VIDEODB_ID_EPISODE_PARENTPATHID, pathID));
-    GetEpisodesByWhere(VIDEO::DB_PATH::TVSHOW_TITLES, filter, items, true, SortDescription(),
-                       getDetails);
+    GetEpisodesByWhere(VIDEO::DB_PATH::TVSHOW_TITLES, filter, items, SortDescription(), getDetails);
   }
   else if (content == MEDIA::CONTENT::TVSHOWS)
   {
@@ -13148,11 +13791,11 @@ bool CVideoDatabase::GetItemsForPath(const std::string& content,
   else if (content == MEDIA::CONTENT::MUSICVIDEOS)
   {
     Filter filter(PrepareSQL("c%02d=%d", VIDEODB_ID_MUSICVIDEO_PARENTPATHID, pathID));
-    GetMusicVideosByWhere(VIDEO::DB_PATH::MUSICVIDEO_TITLES, filter, items, true, SortDescription(),
+    GetMusicVideosByWhere(VIDEO::DB_PATH::MUSICVIDEO_TITLES, filter, items, SortDescription(),
                           getDetails);
   }
-  for (const auto& item : items)
-    item->SetPath(item->GetVideoInfoTag()->m_basePath);
+  for (auto& item : items)
+    item = std::make_shared<CFileItem>(*item, item->GetVideoInfoTag()->m_basePath);
   return !items.IsEmpty();
 }
 
@@ -13468,43 +14111,45 @@ bool CVideoDatabase::GetFilter(CDbUrl &videoUrl, Filter &filter, SortDescription
   auto option = options.find("xsp");
   if (option != options.end())
   {
-    PLAYLIST::CSmartPlaylist xsp;
+    MEDIA::CLibraryQuery xsp;
     if (!xsp.LoadFromJson(option->second.asString()))
       return false;
 
     // check if the filter playlist matches the item type
-    if (xsp.GetType() == itemType ||
-       (xsp.GetGroup() == itemType && !xsp.IsGroupMixed()) ||
-        // handle episode listings with videodb://tvshows/titles/ which get the rest
-        // of the path (season and episodeid) appended later
-       (xsp.GetType() == MEDIA::CONTENT::EPISODES && itemType == MEDIA::CONTENT::TVSHOWS))
+    const std::optional<MEDIA::TYPE> xspItemType{
+        MEDIA::LIBRARY_QUERY::ItemTypeIn(xsp.GetType(), MEDIA::MediaSection::VIDEO)};
+    if (xspItemType && xsp.AppliesTo(MEDIA::MediaSection::VIDEO, itemType, false))
     {
-      std::set<std::string, std::less<>> playlists;
-      filter.AppendWhere(xsp.GetWhereClause(*this, playlists));
-
-      if (xsp.GetLimit() > 0)
-        sorting.limitEnd = xsp.GetLimit();
-      if (xsp.GetOrder() != SortBy::NONE)
-        sorting.sortBy = xsp.GetOrder();
-      if (xsp.GetOrderDirection() != SortOrder::NONE)
-        sorting.sortOrder = xsp.GetOrderDirection();
-      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING))
-        sorting.sortAttributes = SortAttributeIgnoreArticle;
+      const std::optional<std::string> where = xsp.GetWhereClause(*this, *xspItemType, false);
+      if (!where)
+      {
+        return false;
+      }
+      filter.AppendWhere(*where);
+      xsp.ApplyOrder(sorting, CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                                  CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING));
     }
   }
 
   option = options.find("filter");
   if (option != options.end())
   {
-    PLAYLIST::CSmartPlaylist xspFilter;
+    MEDIA::CLibraryQuery xspFilter;
     if (!xspFilter.LoadFromJson(option->second.asString()))
       return false;
 
     // check if the filter playlist matches the item type
-    if (xspFilter.GetType() == itemType)
+    const std::optional<MEDIA::TYPE> filterItemType{
+        MEDIA::LIBRARY_QUERY::ItemTypeIn(xspFilter.GetType(), MEDIA::MediaSection::VIDEO)};
+    if (filterItemType && xspFilter.AppliesTo(MEDIA::MediaSection::VIDEO, itemType, true))
     {
-      std::set<std::string, std::less<>> playlists;
-      filter.AppendWhere(xspFilter.GetWhereClause(*this, playlists));
+      const std::optional<std::string> where =
+          xspFilter.GetWhereClause(*this, *filterItemType, false);
+      if (!where)
+      {
+        return false;
+      }
+      filter.AppendWhere(*where);
     }
     // remove the filter if it doesn't match the item type
     else
@@ -13523,7 +14168,7 @@ bool CVideoDatabase::SetVideoUserRating(int dbId, int rating, MEDIA::TYPE mediaT
     if (nullptr == m_pDS)
       return false;
 
-    if (mediaType == MEDIA::TYPE::NONE)
+    if (!MEDIA::IsMedia(mediaType))
       return false;
 
     std::string sql;
@@ -13548,6 +14193,24 @@ bool CVideoDatabase::SetVideoUserRating(int dbId, int rating, MEDIA::TYPE mediaT
   return false;
 }
 
+void CVideoDatabase::PrepareDateAdded(const std::string& fileAndPath)
+{
+  m_preparedDatesAdded.insert_or_assign(fileAndPath, GetDateAdded(fileAndPath));
+}
+
+void CVideoDatabase::ForgetPreparedDatesAdded()
+{
+  m_preparedDatesAdded.clear();
+}
+
+CDateTime CVideoDatabase::DateAddedOf(const std::string& path, const CDateTime& dateAdded) const
+{
+  if (const auto prepared{m_preparedDatesAdded.find(path)};
+      !dateAdded.IsValid() && prepared != m_preparedDatesAdded.end())
+    return prepared->second;
+  return GetDateAdded(path, dateAdded);
+}
+
 CDateTime CVideoDatabase::GetDateAdded(const std::string& filename,
                                        CDateTime dateAdded /* = CDateTime() */)
 {
@@ -13568,7 +14231,7 @@ CDateTime CVideoDatabase::GetDateAdded(const std::string& filename,
         dateAdded = CFileUtils::GetModificationDate(filename, true);
     }
 
-    // 0 use the current datetime if non of the above match or one returns an invalid datetime
+    // 0 use the current datetime if none of the above match or one returns an invalid datetime
     if (!dateAdded.IsValid())
       dateAdded = CDateTime::GetCurrentDateTime();
     }
@@ -13647,17 +14310,6 @@ bool CVideoDatabase::EraseAllForFile(const std::string& fileNameAndPath)
     return false;
   }
   return true;
-}
-
-std::string CVideoDatabase::GetVideoItemTitle(VideoDbContentType itemType, int dbId)
-{
-  switch (itemType)
-  {
-    case VideoDbContentType::MOVIES:
-      return GetMovieTitle(dbId);
-    default:
-      return "";
-  }
 }
 
 void CVideoDatabase::UpdateVideoVersionTypeTable()
@@ -13793,29 +14445,21 @@ void CVideoDatabase::GetVideoVersions(VideoDbContentType itemType,
     for (const auto& [name, id, idFile] : versions)
     {
       CVideoInfoTag infoTag;
-      if (GetFileInfo("", infoTag, idFile))
+      if (GetVideoAssetInfo(idFile, id, name, videoAssetType, *videoItem.GetVideoInfoTag(),
+                            infoTag))
       {
-        infoTag.SetMediaType(MEDIA::TYPE::VIDEO_VERSION);
-        infoTag.m_iDbId = idFile;
-        infoTag.GetAssetInfo().SetId(id);
-        infoTag.GetAssetInfo().SetTitle(name);
-        infoTag.GetAssetInfo().SetType(videoAssetType);
-        infoTag.m_strTitle = name;
-
-        infoTag.m_strPictureURL = videoItem.GetVideoInfoTag()->m_strPictureURL;
-        infoTag.m_fanart = videoItem.GetVideoInfoTag()->m_fanart;
-
-        auto item(std::make_shared<CFileItem>(infoTag));
-        item->SetTitle(name);
-        item->SetLabel(name);
-
+        std::shared_ptr<CFileItem> item;
         CVideoDbUrl itemUrl;
         if (itemUrl.FromString(StringUtils::Format("{}{}",
                                                    VIDEO::DB_PATH::MOVIE_VIDEO_VERSIONS, id)))
         {
           itemUrl.AddOption("mediaid", dbId);
-          item->SetPath(itemUrl.ToString());
+          item = std::make_shared<CFileItem>(itemUrl.ToString(), infoTag);
         }
+        else
+          item = std::make_shared<CFileItem>(infoTag);
+        item->SetTitle(name);
+        item->SetLabel(name);
 
         item->SetDynPath(std::move(infoTag.m_strFileNameAndPath));
 
@@ -13830,6 +14474,28 @@ void CVideoDatabase::GetVideoVersions(VideoDbContentType itemType,
   {
     CLog::LogF(LOGERROR, "failed for ({}, {})", mediaType, dbId);
   }
+}
+
+bool CVideoDatabase::GetVideoAssetInfo(int idFile,
+                                       int idType,
+                                       const std::string& name,
+                                       VideoAssetType type,
+                                       const CVideoInfoTag& owner,
+                                       CVideoInfoTag& details)
+{
+  if (!GetFileInfo("", details, idFile))
+    return false;
+
+  details.SetMediaType(MEDIA::TYPE::VIDEO_VERSION);
+  details.m_iDbId = idFile;
+  details.GetAssetInfo().SetId(idType);
+  details.GetAssetInfo().SetTitle(name);
+  details.GetAssetInfo().SetType(type);
+  details.m_strTitle = name;
+
+  details.m_strPictureURL = owner.m_strPictureURL;
+  details.m_fanart = owner.m_fanart;
+  return true;
 }
 
 void CVideoDatabase::GetDefaultVideoVersion(VideoDbContentType itemType, int dbId, CFileItem& item)
@@ -13916,37 +14582,36 @@ bool CVideoDatabase::ConvertVideoToVersion(VideoDbContentType itemType,
   else
     return false;
 
-  if (idFile < 0)
+  if (idFile < 0 || !m_pDB)
     return false;
 
-  BeginTransaction();
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+  const auto fail{[this, inTransaction]
+                  {
+                    if (!inTransaction)
+                      RollbackTransaction();
+                    return false;
+                  }};
 
   if (dbIdSource != dbIdTarget)
   {
     // Transfer all assets (versions, extras,...) to the new movie.
     if (!UpdateAssetsOwner(mediaType, dbIdSource, dbIdTarget))
-    {
-      RollbackTransaction();
-      return false;
-    }
+      return fail();
 
     // version-level art doesn't need any change.
     // 'movie' art is converted to 'videoversion' art.
     if (!SetVideoVersionDefaultArt(idFile, dbIdSource, mediaType))
-    {
-      RollbackTransaction();
-      return false;
-    }
+      return fail();
 
     if (itemType == VideoDbContentType::MOVIES)
     {
       // The file is kept as the new asset, and so are its streamdetails
       if (!DeleteMovie(dbIdSource, DeleteMovieCascadeAction::ALL_ASSETS_NOT_STREAMDETAILS,
                        DeleteMovieHashAction::HASH_PRESERVE))
-      {
-        RollbackTransaction();
-        return false;
-      }
+        return fail();
     }
   }
 
@@ -13960,21 +14625,19 @@ bool CVideoDatabase::ConvertVideoToVersion(VideoDbContentType itemType,
                        idVideoVersion, assetType, idFile);
 
   if (!ExecuteQuery(query))
-  {
-    RollbackTransaction();
-    return false;
-  }
+    return fail();
 
-  CommitTransaction();
+  if (!inTransaction)
+    CommitTransaction();
 
   return true;
 }
 
-bool CVideoDatabase::AddOrUpdateVideoVersion(VideoDbContentType itemType,
-                                             int dbIdSource,
-                                             int idFile,
-                                             int idVideoVersion,
-                                             VideoAssetType assetType)
+bool CVideoDatabase::LinkVideoAsset(VideoDbContentType itemType,
+                                    int dbIdSource,
+                                    int idFile,
+                                    int idVideoVersion,
+                                    VideoAssetType assetType)
 {
   if (!m_pDB || !m_pDS)
     return false;
@@ -14125,8 +14788,12 @@ bool CVideoDatabase::SetDefaultVideoVersion(VideoDbContentType itemType, int dbI
       if (idOldFile == idFile)
         CLog::LogF(LOGDEBUG, "Default version of movie id {} unchanged (file id {})", dbId, idFile);
       else
+      {
         CLog::LogF(LOGDEBUG, "Default version of movie id {} changed from file id {} to file id {}",
                    dbId, idOldFile, idFile);
+        if (!inTransaction)
+          AnnounceItemChanged(MEDIA::TYPE::MOVIE, dbId);
+      }
     }
 
     return true;
@@ -14173,7 +14840,7 @@ bool CVideoDatabase::IsDefaultVideoVersion(int idFile)
   return false;
 }
 
-bool CVideoDatabase::DeleteVideoAsset(int idFile,
+bool CVideoDatabase::UnlinkVideoAsset(int idFile,
                                       DeleteMovieHashAction hashAction /* = HASH_DELETE */)
 {
   if (!m_pDB || !m_pDS)
@@ -14214,6 +14881,262 @@ bool CVideoDatabase::DeleteVideoAsset(int idFile,
   }
 }
 
+bool CVideoDatabase::RemoveVideoAsset(int idFile)
+{
+  if (!m_pDB || !m_pDS)
+    return false;
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+
+  const std::string path{GetSingleValue(PrepareSQL(
+      "SELECT strPath FROM path JOIN files ON files.idPath = path.idPath WHERE files.idFile = %i",
+      idFile))};
+  const int idMovie{GetSingleValueInt(
+      PrepareSQL("SELECT idMedia FROM videoversion WHERE idFile = %i AND media_type = '%s'", idFile,
+                 NameOf(MEDIA::TYPE::MOVIE).c_str()))};
+  if (!UnlinkVideoAsset(idFile) || (URIUtils::IsBlurayPath(path) && !DeleteFile(idFile)))
+  {
+    if (!inTransaction)
+      RollbackTransaction();
+    return false;
+  }
+  if (inTransaction)
+    return true;
+  if (!CommitTransaction())
+    return false;
+
+  if (idMovie > 0)
+    AnnounceItemChanged(MEDIA::TYPE::MOVIE, idMovie);
+  return true;
+}
+
+bool CVideoDatabase::CanAddVideoAsset(int idFile)
+{
+  if (!IsDefaultVideoVersion(idFile))
+    return true;
+
+  CFileItemList versions;
+  GetVideoVersions(
+      VideoDbContentType::MOVIES,
+      GetSingleValueInt(PrepareSQL("SELECT idMedia FROM videoversion WHERE idFile = %i", idFile)),
+      versions, VideoAssetType::VERSION);
+  return versions.Size() <= 1;
+}
+
+int CVideoDatabase::ConvertVersionToVideo(const CVideoInfoTag& movie, const CVideoInfoTag& version)
+{
+  if (!m_pDB || !m_pDS)
+    return -1;
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+
+  // The version-level information (art, name, file, stream details) is captured and the version
+  // recreated as a movie after it is unlinked, rather than its stored data being built up into one
+  int idNewMovie{-1};
+  ART::Artwork artwork;
+  if (GetArtForAsset(version.m_iDbId, ArtFallbackOptions::PARENT, artwork) &&
+      UnlinkVideoAsset(version.m_iDbId))
+  {
+    // All versions of a movie share its fields
+    CVideoInfoTag details{movie};
+    // Force a movie record creation - the parent movie is found otherwise.
+    details.m_iDbId = -1;
+    details.m_iFileId = version.m_iFileId;
+    details.m_strFileNameAndPath = version.m_strFileNameAndPath;
+    details.m_basePath = version.m_basePath;
+    details.m_parentPathID = version.m_parentPathID;
+    details.m_dateAdded = version.m_dateAdded;
+    details.m_streamDetails = version.m_streamDetails;
+    // Preserve the version name
+    details.GetAssetInfo().Clear();
+    details.GetAssetInfo().SetTitle(version.GetAssetInfo().GetTitle());
+
+    std::vector<int> showIds;
+    if (const int idMovie{SetDetailsForMovie(details, artwork)};
+        idMovie >= 0 && idMovie != movie.m_iDbId && GetLinksToTvShow(movie.m_iDbId, showIds) &&
+        (showIds.empty() || LinkMovieToTvshows(idMovie, showIds, false)))
+      idNewMovie = idMovie;
+  }
+
+  if (idNewMovie < 0)
+  {
+    if (!inTransaction)
+      RollbackTransaction();
+    return -1;
+  }
+  if (!inTransaction)
+    CommitTransaction();
+  return idNewMovie;
+}
+
+CVideoDatabase::PlaylistRevertResult CVideoDatabase::RevertPlaylistsToDisc(
+    const std::string& disc,
+    const std::vector<DiscPlaylist>& playlists,
+    std::vector<PlaylistRevert>& reverted)
+{
+  if (!m_pDB || !m_pDS)
+    return PlaylistRevertResult::FAILED;
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+  const auto fail{[this, inTransaction](PlaylistRevertResult result)
+                  {
+                    if (!inTransaction)
+                      RollbackTransaction();
+                    return result;
+                  }};
+
+  std::vector<int> moviesLosingExtras;
+  for (const auto& it : playlists)
+  {
+    // An extra is the playlist, so it goes rather than falling back to the whole disc
+    if (it.mediaType == VideoDbContentType::MOVIES && it.itemType == VideoAssetType::EXTRA)
+    {
+      if (!RemoveVideoAsset(it.idFile))
+      {
+        CLog::LogF(LOGERROR, "Failed to remove the extra of movie {} on playlist {}", it.idMedia,
+                   it.playlist);
+        return fail(PlaylistRevertResult::FAILED);
+      }
+      moviesLosingExtras.emplace_back(it.idMedia);
+      continue;
+    }
+
+    const MEDIA::TYPE mediaType{it.mediaType == VideoDbContentType::EPISODES ? MEDIA::TYPE::EPISODE
+                                                                             : MEDIA::TYPE::MOVIE};
+
+    // History belongs to the playlist (watched counts etc.), so it is not carried over.
+    // An item already at the disc keeps its own, as SetFileForMedia() rewrites the row
+    CVideoInfoTag discFile;
+    const bool discInUse{GetFileInfo(disc, discFile)};
+    const int newIdFile{SetFileForMedia(
+        disc, it.mediaType, it.idMedia,
+        FileRecord{.m_idFile = it.idFile,
+                   .m_playCount = discInUse ? discFile.GetPlayCount() : -1,
+                   .m_lastPlayed = discInUse ? discFile.m_lastPlayed : CDateTime{},
+                   .m_dateAdded = discInUse ? discFile.m_dateAdded : it.dateAdded})};
+    if (newIdFile <= 0)
+    {
+      CLog::LogF(LOGERROR, "Failed to move {} {} off playlist {}", mediaType, it.idMedia,
+                 it.playlist);
+      return fail(PlaylistRevertResult::FAILED);
+    }
+    if (CVideoInfoTag oldFile;
+        it.mediaType == VideoDbContentType::MOVIES && GetFileInfo("", oldFile, it.idFile))
+    {
+      CLog::LogF(LOGERROR, "File {} is still in use after moving {} {} to file {}", it.idFile,
+                 mediaType, it.idMedia, newIdFile);
+      return fail(PlaylistRevertResult::IN_USE);
+    }
+
+    CVideoInfoTag details;
+    if (it.mediaType == VideoDbContentType::MOVIES)
+    {
+      if (!GetMovieInfo("", details, it.idMedia, -1, newIdFile))
+      {
+        CLog::LogF(LOGERROR, "Failed to read movie {} on file {}", it.idMedia, newIdFile);
+        return fail(PlaylistRevertResult::FAILED);
+      }
+    }
+    else
+    {
+      details = GetDetailsByTypeAndId(it.mediaType, it.idMedia);
+      if (details.m_iDbId < 0)
+      {
+        CLog::LogF(LOGERROR, "Failed to read {} {}", mediaType, it.idMedia);
+        return fail(PlaylistRevertResult::FAILED);
+      }
+    }
+
+    CLog::LogF(LOGDEBUG, "{} {} moved from playlist {} to file {}", mediaType, it.idMedia,
+               it.playlist, newIdFile);
+    reverted.emplace_back(
+        PlaylistRevert{.details = details, .oldIdFile = it.idFile, .playlist = it.playlist});
+  }
+
+  if (inTransaction)
+    return PlaylistRevertResult::DONE;
+  if (!CommitTransaction())
+  {
+    CLog::LogF(LOGERROR, "Failed to commit the playlist reassignment");
+    RollbackTransaction();
+    return PlaylistRevertResult::FAILED;
+  }
+
+  for (const auto& r : reverted)
+    AnnounceItemChanged(r.details.GetMediaType(), r.details.m_iDbId);
+  for (const int idMovie : moviesLosingExtras)
+    AnnounceItemChanged(MEDIA::TYPE::MOVIE, idMovie);
+  return PlaylistRevertResult::DONE;
+}
+
+bool CVideoDatabase::PlayedItemMovesFile(const CFileItem& item)
+{
+  const CVideoInfoTag* tag{item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr};
+  if (!tag || tag->m_iFileId < 0)
+    return false; // No tag or file to update
+  if (tag->m_iDbId < 0 && item.GetVideoContentType() != VideoDbContentType::UNKNOWN)
+    return false; // No video db item to update
+  return (URIUtils::IsBlurayPath(item.GetDynPath()) &&
+          !URIUtils::IsStack(tag->m_strFileNameAndPath) &&
+          tag->m_strFileNameAndPath != item.GetDynPath()) || // Bluray path to update
+         // Playlist chosen by the user, or main title of a disc
+         item.GetProperty(ITEM::PROPERTY::NEW_PLAYLIST_PATH).asBoolean(false) ||
+         item.GetProperty(ITEM::PROPERTY::NEW_STACK_PATH).asBoolean(false); // Stack path to update
+}
+
+std::optional<CVideoDatabase::PlayedFileMove> CVideoDatabase::MoveFileOfPlayedItem(
+    const CFileItem& item, const std::string& file)
+{
+  if (!m_pDB || !m_pDS)
+    return {};
+
+  if (!PlayedItemMovesFile(item))
+    return {};
+
+  const CVideoInfoTag* tag{item.GetVideoInfoTag()};
+
+  // An asset played from its own row (eg. an extra) is identified by its file
+  PlayedFileMove move{.mediaType = tag->GetMediaType(), .idMedia = tag->m_iDbId};
+  if (move.mediaType == MEDIA::TYPE::VIDEO_VERSION)
+  {
+    move.mediaType = MEDIA::TYPE::MOVIE;
+    move.idMedia = GetSingleValueInt(
+        PrepareSQL("SELECT idMedia FROM videoversion WHERE idFile = %i", tag->m_iFileId));
+    if (move.idMedia <= 0)
+      move.idMedia = -1;
+  }
+
+  const bool inTransaction{m_pDB->in_transaction()};
+  if (!inTransaction)
+    BeginTransaction();
+  // tag->m_iFileId is the file originally played, which is not the movie's own file when it was a
+  // version other than the default one
+  const int newIdFile{SetFileForMedia(file, item.GetVideoContentType(), move.idMedia,
+                                      FileRecord{.m_idFile = tag->m_iFileId,
+                                                 .m_playCount = tag->GetPlayCount(),
+                                                 .m_lastPlayed = tag->m_lastPlayed,
+                                                 .m_dateAdded = tag->m_dateAdded})};
+  if (newIdFile <= 0)
+  {
+    if (!inTransaction)
+      RollbackTransaction();
+    return {};
+  }
+  if (!inTransaction)
+    CommitTransaction();
+
+  move.idFile = newIdFile;
+  if (newIdFile != tag->m_iFileId)
+    move.replacedIdFile = tag->m_iFileId;
+  return move;
+}
+
 void CVideoDatabase::SetVideoVersion(int idFile, int idVideoVersion)
 {
   if (!m_pDB || !m_pDS)
@@ -14239,10 +15162,20 @@ bool CVideoDatabase::AddVideoAsset(VideoDbContentType itemType,
   if (!m_pDB || !m_pDS)
     return false;
 
-  assert(m_pDB->in_transaction() == false);
-
   if (itemType != VideoDbContentType::MOVIES)
     return false;
+
+  if (const int idExisting{GetFileId(item.GetDynPath())};
+      idExisting >= 0 && IsDefaultVideoVersion(idExisting))
+  {
+    const int idMovie{GetSingleValueInt(
+        PrepareSQL("SELECT idMedia FROM videoversion WHERE idFile = %i", idExisting))};
+    if (idMovie > 0 && idMovie != dbId)
+      return CanAddVideoAsset(idExisting) &&
+             ConvertVideoToVersion(itemType, idMovie, dbId, idVideoAsset, videoAssetType);
+  }
+
+  const bool inTransaction{m_pDB->in_transaction()};
 
   int idFile;
   if (item.HasVideoInfoTag())
@@ -14260,35 +15193,44 @@ bool CVideoDatabase::AddVideoAsset(VideoDbContentType itemType,
 
   try
   {
-    BeginTransaction();
+    if (!inTransaction)
+      BeginTransaction();
 
-    if (!AddOrUpdateVideoVersion(itemType, dbId, idFile, idVideoAsset, videoAssetType))
+    if (!LinkVideoAsset(itemType, dbId, idFile, idVideoAsset, videoAssetType))
     {
-      RollbackTransaction();
+      if (!inTransaction)
+        RollbackTransaction();
       return false;
     }
 
     if (item.HasVideoInfoTag() && item.GetVideoInfoTag()->HasStreamDetails() &&
         !SetStreamDetailsForFileId(item.GetVideoInfoTag()->m_streamDetails, idFile))
     {
-      RollbackTransaction();
+      if (!inTransaction)
+        RollbackTransaction();
       return false;
     }
+
+    if (item.HasVideoInfoTag() && item.GetVideoInfoTag()->HasContentGeometry())
+      SetContentGeometry(idFile, item.GetVideoInfoTag()->m_contentGeometry.Get());
 
     if (!SetArtForItem(idFile, MEDIA::TYPE::VIDEO_VERSION, item.GetArt()))
     {
-      RollbackTransaction();
+      if (!inTransaction)
+        RollbackTransaction();
       return false;
     }
 
-    CommitTransaction();
+    if (!inTransaction)
+      CommitTransaction();
 
     return true;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "failed for video {}", dbId);
-    RollbackTransaction();
+    if (!inTransaction)
+      RollbackTransaction();
     return false;
   }
 }
@@ -14589,15 +15531,14 @@ std::vector<std::string> CVideoDatabase::GetUsedImages(
     if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
             CSettings::SETTING_MYVIDEOS_EXTRACTCHAPTERTHUMBS))
     {
-      std::vector<std::string> foundVideoFiles;
+      std::unordered_set<std::string> foundVideoFiles;
       for (const auto& image : imagesToCheck)
       {
         auto imageFile = IMAGE_FILES::CImageFileURL(image);
         if (imageFile.GetSpecialType() == "video" && !imageFile.GetOption("chapter").empty())
         {
           const auto& target = imageFile.GetTargetFile();
-          const auto quickFind = std::ranges::find(foundVideoFiles, target);
-          if (quickFind != foundVideoFiles.end())
+          if (foundVideoFiles.contains(target))
           {
             result.emplace_back(image);
           }
@@ -14607,7 +15548,7 @@ std::vector<std::string> CVideoDatabase::GetUsedImages(
             if (fileId != -1)
             {
               result.emplace_back(image);
-              foundVideoFiles.emplace_back(target);
+              foundVideoFiles.emplace(target);
             }
           }
         }
@@ -14625,5 +15566,6 @@ std::vector<std::string> CVideoDatabase::GetUsedImages(
 
 void CVideoDatabase::SetTrailerForMovie(int idMovie, const std::string& trailer)
 {
-  SetSingleValue(VideoDbContentType::MOVIES, VIDEODB_ID_TRAILER, idMovie, trailer);
+  if (SetSingleValue(VideoDbContentType::MOVIES, idMovie, VIDEODB_ID_TRAILER, trailer))
+    AnnounceItemChanged(MEDIA::TYPE::MOVIE, idMovie);
 }

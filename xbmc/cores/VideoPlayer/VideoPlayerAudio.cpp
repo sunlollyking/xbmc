@@ -83,7 +83,7 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
 {
   CLog::Log(LOGINFO, "Finding audio codec for: {}", hints.codec);
   bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
-  if (m_processInfo.IsRealtimeStream())
+  if (MustDecodeRealtime())
     allowpassthrough = false;
 
   CAEStreamInfo::DataType streamType =
@@ -132,6 +132,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
     SwitchCodecIfNeeded();
 
   m_audioClock = 0;
+  m_hasAudioTimestamp = false;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
 
   m_prevsynctype = -1;
@@ -162,6 +163,10 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
 
   // send abort message to the audio queue
   m_messageQueue.Abort();
+
+  // don't let the thread wait out its add-data timeout on a stalled sink
+  if (!bWait)
+    m_audioSink.AbortAddPackets();
 
   CLog::Log(LOGINFO, "Waiting for audio thread to exit");
 
@@ -200,23 +205,14 @@ void CVideoPlayerAudio::OnStartup()
 
 void CVideoPlayerAudio::UpdatePlayerInfo()
 {
-  std::ostringstream s;
-  s << "aq:" << std::setw(2) << std::min(99, m_messageQueue.GetLevel());
-  s << "% " << std::fixed << std::setprecision(3) << m_messageQueue.GetTimeSize();
-  s << "s, Kb/s:" << std::fixed << std::setprecision(2) << m_audioStats.GetBitrate() / 1024.0;
-
-  // print a/v discontinuity adjustments counter when audio is not resampled (passthrough mode)
-  if (m_synctype == SYNC_DISCON)
-    s << ", a/v corrections (" << m_disconAdjustTimeMs << "ms): " << m_disconAdjustCounter;
-
-  //print the inverse of the resample ratio, since that makes more sense
-  //if the resample ratio is 0.5, then we're playing twice as fast
-  else if (m_synctype == SYNC_RESAMPLE)
-    s << ", rr:" << std::fixed << std::setprecision(5) << 1.0 / m_audioSink.GetResampleRatio();
-
   SInfo info;
-  info.info        = s.str();
-  info.pts         = m_audioSink.GetPlayingPts();
+  info.pts = m_audioSink.GetPlayingPts();
+  info.bitrate = m_audioStats.GetBitrate();
+  info.queueLevel = std::min(99, m_messageQueue.GetLevel());
+  info.syncType = m_synctype;
+  info.disconAdjustCounter = m_disconAdjustCounter;
+  if (m_synctype == SYNC_RESAMPLE)
+    info.resampleRatio = m_audioSink.GetResampleRatio();
   info.passthrough = m_pAudioCodec && m_pAudioCodec->NeedPassthrough();
 
   {
@@ -224,8 +220,8 @@ void CVideoPlayerAudio::UpdatePlayerInfo()
     m_info = info;
   }
 
-  m_processInfo.SetAudioLiveBitRate(m_audioStats.GetBitrate());
-  m_processInfo.SetAudioQueueLevel(std::min(99, m_messageQueue.GetLevel()));
+  m_processInfo.SetAudioLiveBitRate(info.bitrate);
+  m_processInfo.SetAudioQueueLevel(info.queueLevel);
   m_processInfo.SetAudioQueueDataLevel(std::min(99, m_messageQueue.GetLevel(true)));
 }
 
@@ -340,6 +336,7 @@ void CVideoPlayerAudio::Process()
       m_audioSink.Flush();
       m_stalled = true;
       m_audioClock = 0;
+      m_hasAudioTimestamp = false;
       audioframe.nb_frames = 0;
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
     }
@@ -349,7 +346,9 @@ void CVideoPlayerAudio::Process()
       m_audioSink.Flush();
       m_stalled = true;
       m_audioClock = 0;
+      m_hasAudioTimestamp = false;
       audioframe.nb_frames = 0;
+      m_holdPending = false;
 
       if (sync)
       {
@@ -396,6 +395,15 @@ void CVideoPlayerAudio::Process()
       m_paused = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
       CLog::Log(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_PAUSE: {}", m_paused);
     }
+    else if (pMsg->IsType(CDVDMsg::PLAYER_AUDIO_FORMAT_HOLD))
+    {
+      // GENERAL_PAUSE only stops this thread; the output has to stop too, or the audio already
+      // buffered downstream plays into a receiver that is still acquiring the format.
+      if (std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value)
+        m_audioSink.Hold();
+      else if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC && m_speed != DVD_PLAYSPEED_PAUSE)
+        m_audioSink.Resume();
+    }
     else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))
     {
       SStateMsg msg;
@@ -417,6 +425,7 @@ void CVideoPlayerAudio::Process()
           m_audioSink.Flush();
           audioframe.nb_frames = 0;
         }
+        m_hasAudioTimestamp = false;
         m_syncState = IDVDStreamPlayer::SYNC_STARTING;
         continue;
       }
@@ -471,6 +480,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     else
     {
       m_audioClock = audioframe.pts;
+      m_hasAudioTimestamp = true;
     }
 
     if (audioframe.format.m_sampleRate && m_streaminfo.samplerate != (int) audioframe.format.m_sampleRate)
@@ -488,7 +498,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
     // if stream switches to realtime, disable pass through
     // or switch to resample
-    if (m_processInfo.IsRealtimeStream() && m_synctype != SYNC_RESAMPLE)
+    if (m_processInfo.IsRealtimeStream() && m_synctype != SYNC_RESAMPLE &&
+        !(m_pAudioCodec->NeedPassthrough() && !MustDecodeRealtime()))
     {
       m_synctype = SYNC_RESAMPLE;
       if (SwitchCodecIfNeeded())
@@ -513,6 +524,9 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     if (m_streaminfo.codec == AV_CODEC_ID_FLAC && m_streaminfo.channellayout)
       audioframe.format.m_channelLayout = CAEUtil::GetAEChannelLayout(m_streaminfo.channellayout);
 
+    // Only the start of a playback holds, not a later track or codec change
+    const bool playbackStart = m_playbackStart.exchange(false);
+
     // we have successfully decoded an audio frame, setup renderer to match
     if (!m_audioSink.IsValidFormat(audioframe))
     {
@@ -523,6 +537,14 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
       if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
         CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
+      else if (playbackStart || m_holdPending)
+      {
+        // Armed here, resolved once real audio has reached the sink: whether the wire format
+        // changed is the engine's to answer, and it has not configured the sink yet. A sink
+        // replaced before then still belongs to the start.
+        m_holdPending = true;
+        m_holdDelivered = 0.0;
+      }
 
       m_prevsynctype = -1;
 
@@ -530,15 +552,21 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
         m_audioSink.Resume();
     }
 
+    const CVideoSettings videoSettings = m_processInfo.GetVideoSettings();
     m_audioSink.SetDynamicRangeCompression(
-        static_cast<long>(m_processInfo.GetVideoSettings().m_VolumeAmplification * 100));
+        static_cast<long>(videoSettings.m_VolumeAmplification * 100));
 
     SetSyncType(audioframe.passthrough);
 
     // downmix
-    double clev = audioframe.hasDownmix ? audioframe.centerMixLevel : M_SQRT1_2;
-    double curDB = 20 * log10(clev);
-    audioframe.centerMixLevel = pow(10, (curDB + m_processInfo.GetVideoSettings().m_CenterMixLevel) / 20);
+    const double clev = audioframe.hasDownmix ? audioframe.centerMixLevel : M_SQRT1_2;
+    if (videoSettings.m_CenterMixLevel == 0)
+      audioframe.centerMixLevel = clev;
+    else
+    {
+      const double curDB = 20 * log10(clev);
+      audioframe.centerMixLevel = pow(10, (curDB + videoSettings.m_CenterMixLevel) / 20);
+    }
     audioframe.hasDownmix = true;
   }
 
@@ -564,6 +592,20 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
   audioframe.framesOut += framesOutput;
 
+  // INSYNC, not AddPackets: the sink is paused until the player syncs.
+  if (m_holdPending && m_syncState == IDVDStreamPlayer::SYNC_INSYNC && framesOutput > 0 &&
+      audioframe.nb_frames > 0)
+  {
+    m_holdDelivered +=
+        audioframe.duration * (static_cast<double>(framesOutput) / audioframe.nb_frames);
+    if (m_holdDelivered >= DVD_MSEC_TO_TIME(250))
+    {
+      m_holdPending = false;
+      if (m_audioSink.HasSinkFormatChanged())
+        m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AUDIO_FORMAT_CHANGE));
+    }
+  }
+
   // signal to our parent that we have initialized
   if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
   {
@@ -577,7 +619,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       msg.player = VideoPlayer_AUDIO;
       msg.cachetotal = m_audioSink.GetMaxDelay() * DVD_TIME_BASE;
       msg.cachetime = m_audioSink.GetDelay();
-      msg.timestamp = audioframe.hasTimestamp ? audioframe.pts : DVD_NOPTS_VALUE;
+      msg.timestamp =
+          (audioframe.hasTimestamp || m_hasAudioTimestamp) ? audioframe.pts : DVD_NOPTS_VALUE;
       m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
 
       m_streaminfo.channels = audioframe.format.m_channelLayout.Count();
@@ -597,15 +640,12 @@ void CVideoPlayerAudio::SetSyncType(bool passthrough)
   if (passthrough && m_synctype == SYNC_RESAMPLE)
     m_synctype = SYNC_DISCON;
 
-  //if SetMaxSpeedAdjust returns false, it means no video is played and we need to use clock feedback
-  double maxspeedadjust = 0.0;
-  if (m_synctype == SYNC_RESAMPLE)
-    maxspeedadjust = m_maxspeedadjust;
-
-  m_pClock->SetMaxSpeedAdjust(maxspeedadjust);
-
   if (m_synctype != m_prevsynctype)
   {
+    //if SetMaxSpeedAdjust returns false, it means no video is played and we need to use clock feedback
+    const double maxspeedadjust = m_synctype == SYNC_RESAMPLE ? m_maxspeedadjust : 0.0;
+    m_pClock->SetMaxSpeedAdjust(maxspeedadjust);
+
     const char *synctypes[] = {"clock feedback", "resample", "invalid"};
     int synctype = (m_synctype >= 0 && m_synctype <= 1) ? m_synctype : 2;
     CLog::Log(LOGDEBUG, "CVideoPlayerAudio:: synctype set to {}: {}", m_synctype,
@@ -649,6 +689,11 @@ bool CVideoPlayerAudio::AcceptsData() const
   return !full;
 }
 
+bool CVideoPlayerAudio::MustDecodeRealtime()
+{
+  return m_processInfo.IsRealtimeStream() && !m_processInfo.IsRealtimeAudioPassthroughAllowed();
+}
+
 bool CVideoPlayerAudio::SwitchCodecIfNeeded()
 {
   if (m_displayReset)
@@ -659,7 +704,8 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   m_displayReset = false;
 
   bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
-  if (m_processInfo.IsRealtimeStream() || m_synctype == SYNC_RESAMPLE)
+  // A realtime stream resamples until it is passing through, so that alone does not rule it out
+  if (MustDecodeRealtime() || (m_synctype == SYNC_RESAMPLE && !m_processInfo.IsRealtimeStream()))
     allowpassthrough = false;
 
   CAEStreamInfo::DataType streamType = m_audioSink.GetPassthroughStreamType(
@@ -674,14 +720,36 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   }
 
   m_pAudioCodec = std::move(codec);
+  m_hasAudioTimestamp = false;
 
   return true;
 }
 
 std::string CVideoPlayerAudio::GetPlayerInfo()
 {
-  std::unique_lock lock(m_info_section);
-  return m_info.info;
+  SInfo info;
+  {
+    std::unique_lock lock(m_info_section);
+    info = m_info;
+  }
+  if (info.syncType == -1)
+    return {};
+
+  std::ostringstream stream;
+  stream << "aq:" << std::setw(2) << info.queueLevel;
+  stream << "% " << std::fixed << std::setprecision(3) << m_messageQueue.GetTimeSize();
+  stream << "s, Kb/s:" << std::fixed << std::setprecision(2) << info.bitrate / 1024.0;
+
+  // print a/v discontinuity adjustments counter when audio is not resampled (passthrough mode)
+  if (info.syncType == SYNC_DISCON)
+    stream << ", a/v corrections (" << m_disconAdjustTimeMs << "ms): " << info.disconAdjustCounter;
+
+  //print the inverse of the resample ratio, since that makes more sense
+  //if the resample ratio is 0.5, then we're playing twice as fast
+  else if (info.syncType == SYNC_RESAMPLE)
+    stream << ", rr:" << std::fixed << std::setprecision(5) << 1.0 / info.resampleRatio;
+
+  return stream.str();
 }
 
 int CVideoPlayerAudio::GetAudioChannels()

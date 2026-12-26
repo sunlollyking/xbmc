@@ -53,6 +53,7 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/MediaSettings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
@@ -142,7 +143,7 @@ void CRetroPlayer::SaveVideoSettingsForGame()
 
 std::string CRetroPlayer::GetBezelForGame(const CFileItem& item)
 {
-  std::string bezel = item.GetArt("bezel");
+  std::string bezel = GAME::CGameUtils::GetBezel(item);
   if (!bezel.empty())
     return bezel;
 
@@ -150,7 +151,9 @@ std::string CRetroPlayer::GetBezelForGame(const CFileItem& item)
   if (!db.Open())
     return "";
 
-  const int idGame = db.GetGameIdByFile(item.GetDynPath());
+  // The library knows a zipped game by its archive, not the file inside it
+  // that it is opened as
+  const int idGame = db.GetGameIdByFile(item.GetPath());
   if (idGame <= 0)
     return "";
 
@@ -323,7 +326,8 @@ bool CRetroPlayer::Open(const CFileItem& file, const CPlayerOptions& options)
       m_gameClient->Unload();
     m_gameClient.reset();
     m_streamManager.reset();
-    m_processInfo->GetDisplayPacing().SetRefreshRateSource({});
+    if (m_processInfo)
+      m_processInfo->GetDisplayPacing().SetRefreshRateSource({});
     m_displayClock.reset();
   }
 
@@ -349,6 +353,8 @@ bool CRetroPlayer::CloseFile(bool reopen /* = false */)
   m_playbackControl.reset();
 
   std::unique_lock lock(m_mutex);
+
+  const bool unloadingClient = static_cast<bool>(m_gameClient);
 
   if (m_playback)
     m_playback->Quiesce();
@@ -398,8 +404,14 @@ bool CRetroPlayer::CloseFile(bool reopen /* = false */)
   }
   m_processInfo.reset();
   m_displayClock.reset();
+
   CLog::Log(LOGDEBUG, "RetroPlayer[PLAYER]: Playback stopped");
   m_callback.OnPlayBackStopped();
+
+  // The game client freed most of its memory as it unloaded, and the allocator
+  // can keep freed memory instead of returning it to the system
+  if (unloadingClient)
+    KODI::MEMORY::TrimHeap();
 
   return true;
 }
@@ -874,7 +886,8 @@ void CRetroPlayer::ResetPlayback()
 
 void CRetroPlayer::OpenOSD()
 {
-  CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_DIALOG_GAME_OSD);
+  // Posted, as the OSD is modal and a pause can come in a message its sender waits on
+  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTIVATE_WINDOW, WINDOW_DIALOG_GAME_OSD, 0);
 }
 
 void CRetroPlayer::CloseOSD()

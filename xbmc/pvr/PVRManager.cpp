@@ -52,6 +52,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using namespace PVR;
@@ -218,21 +219,15 @@ CPVRManager::~CPVRManager()
   CLog::LogFC(LOGDEBUG, LOGPVR, "PVR Manager instance destroyed");
 }
 
-void CPVRManager::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                           const std::string& sender,
-                           const std::string& message,
-                           const CVariant& data)
+void CPVRManager::OnGUIEvent(const ANNOUNCEMENT::GUIEvent& event)
 {
   if (!IsStarted())
     return;
 
-  if (flag & ANNOUNCEMENT::GUI)
-  {
-    if (message == "OnScreensaverActivated")
-      m_addons->OnPowerSavingActivated();
-    else if (message == "OnScreensaverDeactivated")
-      m_addons->OnPowerSavingDeactivated();
-  }
+  if (std::holds_alternative<ANNOUNCEMENT::EVENT::GUI::ScreensaverActivated>(event))
+    m_addons->OnPowerSavingActivated();
+  else if (std::holds_alternative<ANNOUNCEMENT::EVENT::GUI::ScreensaverDeactivated>(event))
+    m_addons->OnPowerSavingDeactivated();
 }
 
 std::shared_ptr<CPVRDatabase> CPVRManager::GetTVDatabase() const
@@ -405,7 +400,7 @@ void CPVRManager::Stop(bool bRestart /* = false */)
   if (!bRestart && m_playbackState->IsPlaying())
   {
     CLog::LogFC(LOGDEBUG, LOGPVR, "Stopping PVR playback");
-    CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_STOP);
+    CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_STOP, -1, 1);
   }
 
   CLog::Log(LOGINFO, "PVR Manager: Stopping");
@@ -796,6 +791,7 @@ void CPVRManager::UnloadComponents()
   m_channelGroups->Unload();
   m_providers->Unload();
   m_epgContainer->Unload();
+  m_knownClients.clear();
 }
 
 bool CPVRManager::IsKnownClient(int clientID) const

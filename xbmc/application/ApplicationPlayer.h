@@ -51,6 +51,7 @@ public:
    \brief Whether a file waits to be opened once the playing one is closed.
    */
   bool HasNextItem() const { return m_nextItem.pItem != nullptr; }
+  bool HasNextVideo() const;
   void SetPlaySpeed(float speed);
   void SetTempo(float tempo);
   void FrameAdvance(int frames);
@@ -59,7 +60,7 @@ public:
   void Render(bool clear, uint32_t alpha = 255, bool gui = true);
   bool CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result);
   void FlushRenderer();
-  void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch);
+  void SetRenderViewMode(int mode, float par, float shift, bool stretch);
   float GetRenderAspectRatio() const;
   bool GetRects(CRect& source, CRect& dest, CRect& view) const;
   unsigned int GetOrientation() const;
@@ -116,6 +117,7 @@ public:
   int GetVideoStream();
   int GetVideoStreamCount() const;
   void GetVideoStreamInfo(int streamId, VideoStreamInfo& info) const;
+  int GetWaitingForAudioRemaining() const;
   int GetPrograms(std::vector<ProgramInfo>& programs);
   void SetProgram(int progId);
   int GetProgramsCount() const;
@@ -142,6 +144,7 @@ public:
   bool IsPlayingRDS() const;
   bool IsLiveStream() const;
   bool IsStreaming() const;
+  bool IsWaitingForAudio() const;
   void LoadPage(int p, int sp, unsigned char* buffer);
   bool OnAction(const CAction &action);
 
@@ -170,6 +173,7 @@ public:
   void SetAVDelay(float fValue = 0.0f);
   void SetBookmarks(const std::vector<std::chrono::milliseconds>& bookmarks);
   void SetDynamicRangeCompression(long drc);
+  void NotifyAudioChainReady();
   void SetMute(bool bOnOff);
   bool SetPlayerState(const std::string& state);
   void SetSubtitle(int iStream);

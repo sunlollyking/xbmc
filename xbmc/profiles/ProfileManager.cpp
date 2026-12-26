@@ -114,10 +114,10 @@ void CProfileManager::OnSettingsLoaded()
   }
 
   CDirectory::Create(strDir);
-  CDirectory::Create(URIUtils::AddFileToFolder(strDir,"music"));
-  CDirectory::Create(URIUtils::AddFileToFolder(strDir,"video"));
-  CDirectory::Create(URIUtils::AddFileToFolder(strDir,"mixed"));
-  CDirectory::Create(URIUtils::AddFileToFolder(strDir, "games"));
+  CDirectory::Create(URIUtils::AddFileToFolder(strDir, CUtil::MUSIC_PLAYLISTS_FOLDER));
+  CDirectory::Create(URIUtils::AddFileToFolder(strDir, CUtil::VIDEO_PLAYLISTS_FOLDER));
+  CDirectory::Create(URIUtils::AddFileToFolder(strDir, CUtil::MIXED_PLAYLISTS_FOLDER));
+  CDirectory::Create(URIUtils::AddFileToFolder(strDir, CUtil::GAME_PLAYLISTS_FOLDER));
 }
 
 void CProfileManager::OnSettingsSaved() const
@@ -466,6 +466,9 @@ void CProfileManager::LogOff()
   if (m_currentProfile != MASTER_PROFILE_ID)
   {
     networkManager.NetworkMessage(CNetworkBase::SERVICES_DOWN, 1);
+
+    // LoadProfile() would stop them while holding m_critical
+    g_application.StopServiceAddons();
   }
 
   LoadMasterProfileForLogin();
@@ -497,9 +500,9 @@ bool CProfileManager::DeleteProfile(unsigned int index)
   // Grab the directory before we erase the profile from the vector.
   std::string strDirectory = profile->getDirectory();
 
-  CFileItemPtr item =
-      std::make_shared<CFileItem>(URIUtils::AddFileToFolder(GetUserDataFolder(), strDirectory));
-  item->SetPath(URIUtils::AddFileToFolder(GetUserDataFolder(), strDirectory + "/"));
+  CFileItemPtr item = std::make_shared<CFileItem>(
+      URIUtils::AddFileToFolder(GetUserDataFolder(), strDirectory + "/"),
+      URIUtils::AddFileToFolder(GetUserDataFolder(), strDirectory));
   item->SetFolder(true);
   item->Select(true);
 

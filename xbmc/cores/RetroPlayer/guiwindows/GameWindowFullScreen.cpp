@@ -40,7 +40,7 @@ CGameWindowFullScreen::CGameWindowFullScreen(void)
   m_controlStats = new GUICONTROLSTATS;
 
   // initialize CGUIWindow
-  m_loadType = KEEP_IN_MEMORY;
+  SetLoadType(KEEP_IN_MEMORY);
 
   RegisterWindow();
 }
@@ -92,15 +92,7 @@ bool CGameWindowFullScreen::OnAction(const CAction& action)
       TriggerOSD();
       return true;
     }
-    case ACTION_MOUSE_MOVE:
-    {
-      if (action.GetAmount(2) || action.GetAmount(3))
-      {
-        TriggerOSD();
-        return true;
-      }
-      break;
-    }
+    // A click, not a move: the OSD pauses the game, and a mouse gets nudged
     case ACTION_MOUSE_LEFT_CLICK:
     {
       TriggerOSD();

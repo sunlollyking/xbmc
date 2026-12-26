@@ -72,20 +72,60 @@ public:
   void SetShaderPreset(const std::string& presetPath);
 
   /*!
+   * \brief True if the renderer can draw frames for an HDR10 output
+   */
+  virtual bool SupportsHdr() const { return false; }
+
+  /*!
+   * \brief Whether the shader preset is still to be tried
+   */
+  bool ShaderPresetPending() const
+  {
+    return m_bShadersNeedUpdate && !m_renderSettings.VideoSettings().GetShaderPreset().empty();
+  }
+
+  /*!
+   * \brief Whether the shader preset was tried and couldn't be used, leaving the
+   * plain picture
+   */
+  bool ShaderPresetFailed() const
+  {
+    return !m_bShadersNeedUpdate && !m_bUseShaderPreset &&
+           !m_renderSettings.VideoSettings().GetShaderPreset().empty();
+  }
+
+  /*!
+   * \brief Draw for an HDR10 output, at the given luminance in nits
+   *
+   * \param paperWhite, peak The luminance of ordinary colours and of the
+   *        brightest light, or 0 to draw for SDR
+   */
+  void SetHdrLuminance(unsigned int paperWhite, unsigned int peak)
+  {
+    m_hdrPaperWhite = paperWhite;
+    m_hdrPeak = peak;
+  }
+
+  /*!
    * \brief Draw the game inside a bezel's window, where the bezel frames it well
    *
    * \param window The window on screen, or an empty rectangle for no bezel
    */
   void SetBezelWindow(const CRect& window) { m_bezelWindow = window; }
 
+  /*!
+   * \brief Work out where the current frame goes without drawing it
+   */
+  void UpdateRenderArea();
+
+  /*!
+   * \brief True if the current frame goes inside the bezel's window
+   */
+  bool IsBezelShown() const { return m_bezelShown; }
+
   // Rendering properties
   bool IsVisible() const;
   IRenderBuffer* GetRenderBuffer() const;
-
-  /*!
-   * \brief True if the last frame was drawn inside the bezel's window
-   */
-  bool IsBezelShown() const { return m_bezelShown; }
 
   /*!
    * \brief Record that the renderer was asked for in the current frame
@@ -129,6 +169,8 @@ protected:
   float m_lastTargetWidth{0.0f};
   float m_lastTargetHeight{0.0f};
   ViewportCoordinates m_rotatedDestCoords{};
+  unsigned int m_hdrPaperWhite{0};
+  unsigned int m_hdrPeak{0}; // 0 for SDR
   CRect m_bezelWindow;
   bool m_bezelShown{false};
 

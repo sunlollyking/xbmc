@@ -378,8 +378,7 @@ bool CGUIDialogGameContentSettings::ChoosePlatform()
   select->SetUseDetails(true);
 
   CFileItemList items;
-  const auto none = std::make_shared<CFileItem>(Localize(231));
-  none->SetPath("");
+  const auto none = std::make_shared<CFileItem>("", Localize(231));
   items.Add(none);
 
   std::vector<const PlatformInfo*> platforms;
@@ -391,8 +390,7 @@ bool CGUIDialogGameContentSettings::ChoosePlatform()
   int selected = 0;
   for (const PlatformInfo* platform : platforms)
   {
-    const auto item = std::make_shared<CFileItem>(platform->name);
-    item->SetPath(platform->slug);
+    const auto item = std::make_shared<CFileItem>(platform->slug, platform->name);
     item->SetLabel2(platform->manufacturer +
                     (platform->released > 0 ? " · " + std::to_string(platform->released) : ""));
     if (platform->slug == m_platformSlug)
@@ -426,15 +424,13 @@ bool CGUIDialogGameContentSettings::ChooseScraper()
   select->SetUseDetails(true);
 
   CFileItemList items;
-  const auto none = std::make_shared<CFileItem>(Localize(231));
-  none->SetPath("");
+  const auto none = std::make_shared<CFileItem>("", Localize(231));
   items.Add(none);
 
   int selected = 0;
   for (const ADDON::AddonPtr& scraper : scrapers)
   {
-    const auto item = std::make_shared<CFileItem>(scraper->Name());
-    item->SetPath(scraper->ID());
+    const auto item = std::make_shared<CFileItem>(scraper->ID(), scraper->Name());
     item->SetLabel2(scraper->Summary());
     item->SetArt("icon", scraper->Icon());
     if (scraper->ID() == m_scraperId)
@@ -468,15 +464,13 @@ bool CGUIDialogGameContentSettings::ChooseGameClient()
   select->SetUseDetails(true);
 
   CFileItemList items;
-  const auto none = std::make_shared<CFileItem>(Localize(231));
-  none->SetPath("");
+  const auto none = std::make_shared<CFileItem>("", Localize(231));
   items.Add(none);
 
   int selected = 0;
   for (const ADDON::AddonPtr& addon : addons)
   {
-    const auto item = std::make_shared<CFileItem>(addon->Name());
-    item->SetPath(addon->ID());
+    const auto item = std::make_shared<CFileItem>(addon->ID(), addon->Name());
     item->SetLabel2(addon->Summary());
     item->SetArt("icon", addon->Icon());
     if (addon->ID() == m_gameClient)

@@ -8,6 +8,7 @@
 
 #include "GameServices.h"
 
+#include "ServiceBroker.h"
 #include "controllers/Controller.h"
 #include "controllers/ControllerManager.h"
 #include "cores/RetroPlayer/shaders/ShaderPresetFactory.h"
@@ -90,7 +91,8 @@ void CGameServices::OnAddonRepoInstalled()
   CGameUtils::UpdateInstallableAddons();
 
   // Update game extensions
-  m_fileExtensionProvider.RegisterGameExtensions(CGameUtils::GetGameExtensions());
+  CServiceBroker::GetFileExtensionProvider().RegisterGameExtensions(
+      CGameUtils::GetGameExtensions());
 }
 
 void CGameServices::StartPlaySession(const std::string& gamePath, const std::string& gameClient)

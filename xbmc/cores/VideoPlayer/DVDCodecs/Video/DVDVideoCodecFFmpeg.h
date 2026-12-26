@@ -65,6 +65,7 @@ protected:
 
   AVFrame* m_pFrame = nullptr;;
   AVFrame* m_pDecodedFrame = nullptr;;
+  AVPacket* m_packet{nullptr};
   AVCodecContext* m_pCodecContext = nullptr;;
   std::shared_ptr<CVideoBufferPoolFFmpeg> m_videoBufferPool;
 
@@ -92,6 +93,7 @@ protected:
   int m_iLastKeyframe = 0;
   double m_dts = DVD_NOPTS_VALUE;
   bool m_started = false;
+  bool m_keyframesOnly = false;
   bool m_startedInput = false;
   std::vector<AVPixelFormat> m_formats;
   double m_decoderPts = DVD_NOPTS_VALUE;
@@ -104,6 +106,7 @@ protected:
   CDVDStreamInfo m_hints;
   CDVDCodecOptions m_options;
   bool m_exportDoviRpu = false;
+  bool m_hdr10Plus{false};
   std::map<int64_t, std::vector<uint8_t>> m_av1DoviRpus; // by packet pts
 
   struct CDropControl

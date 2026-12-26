@@ -55,7 +55,8 @@ CVideoPlayerVideo::CVideoPlayerVideo(CDVDClock* pClock,
     IDVDStreamPlayerVideo(processInfo),
     m_messageQueue("video"),
     m_messageParent(parent),
-    m_renderManager(renderManager)
+    m_renderManager(renderManager),
+    m_liveGeometry(parent, processInfo)
 {
   m_pClock = pClock;
   m_pOverlayContainer = pOverlayContainer;
@@ -241,6 +242,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
   ResetSeekDrop();
   m_renderManager.ShowVideo(false);
+  m_liveGeometry.OnStreamOpened();
 }
 
 void CVideoPlayerVideo::ResetSeekDrop()
@@ -467,6 +469,7 @@ void CVideoPlayerVideo::Process()
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
       m_renderManager.ShowVideo(false);
       m_rewindStalled = false;
+      m_liveGeometry.OnFlush();
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH)) // private message sent by (CVideoPlayerVideo::Flush())
     {
@@ -500,6 +503,7 @@ void CVideoPlayerVideo::Process()
 
       m_renderManager.DiscardBuffer();
       FlushMessages();
+      m_liveGeometry.OnFlush();
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))
     {
@@ -672,6 +676,13 @@ void CVideoPlayerVideo::Process()
       {
         SendMessageBack(pMsg);
         onlyPrioMsgs = true;
+
+        // the timeout branch does not take decoder output while paused, without this the
+        // packet would be retried every 1 ms
+        if (m_speed == DVD_PLAYSPEED_PAUSE && !m_processInfo.IsFrameAdvance() &&
+            m_syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+            !(m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer))
+          ProcessDecoderOutput(frametime, pts);
       }
     }
   }
@@ -781,17 +792,18 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     // set stereo mode if not set by decoder
     if (m_picture.stereoMode.empty())
     {
+      const CVideoSettings videoSettings = m_processInfo.GetVideoSettings();
       std::string stereoMode;
-      switch (static_cast<RenderStereoMode>(m_processInfo.GetVideoSettings().m_StereoMode))
+      switch (static_cast<RenderStereoMode>(videoSettings.m_StereoMode))
       {
         case RenderStereoMode::SPLIT_VERTICAL:
           stereoMode = "left_right";
-          if (m_processInfo.GetVideoSettings().m_StereoInvert)
+          if (videoSettings.m_StereoInvert)
             stereoMode = "right_left";
           break;
         case RenderStereoMode::SPLIT_HORIZONTAL:
           stereoMode = "top_bottom";
-          if (m_processInfo.GetVideoSettings().m_StereoInvert)
+          if (videoSettings.m_StereoInvert)
             stereoMode = "bottom_top";
           break;
         default:
@@ -943,7 +955,7 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
   }
 }
 
-CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPicture* pPicture)
+CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* pPicture)
 {
   m_bAbortOutput = false;
 
@@ -963,7 +975,8 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
       config_framerate = 59.94;
   }
 
-  int sorient = m_processInfo.GetVideoSettings().m_Orientation;
+  const CVideoSettings videoSettings = m_processInfo.GetVideoSettings();
+  int sorient = videoSettings.m_Orientation;
   int orientation = sorient != 0 ? (sorient + m_hints.orientation) % 360
                                  : m_hints.orientation;
 
@@ -1045,10 +1058,11 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
     return OUTPUT_AGAIN;
   }
 
+  pPicture->contentRect = m_liveGeometry.OnPicture(*pPicture, m_hints, m_speed);
+
   ProcessOverlays(pPicture, pPicture->pts);
 
-  EINTERLACEMETHOD deintMethod = EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;
-  deintMethod = m_processInfo.GetVideoSettings().m_InterlaceMethod;
+  EINTERLACEMETHOD deintMethod = videoSettings.m_InterlaceMethod;
   if (!m_processInfo.Supports(deintMethod))
     deintMethod = m_processInfo.GetDeinterlacingMethodDefault();
 

@@ -18,6 +18,7 @@
 #include "utils/RegExp.h"
 #include "utils/StreamDetails.h"
 #include "utils/StringUtils.h"
+#include "utils/URIUtils.h"
 #include "utils/XMLUtils.h"
 #include "utils/log.h"
 #include "video/VideoFileItemClassify.h"
@@ -27,12 +28,12 @@
 
 using namespace KODI;
 
-CPlayerSelectionRule::CPlayerSelectionRule(TiXmlElement* pRule)
+CPlayerSelectionRule::CPlayerSelectionRule(tinyxml2::XMLElement* pRule)
 {
   Initialize(pRule);
 }
 
-void CPlayerSelectionRule::Initialize(TiXmlElement* pRule)
+void CPlayerSelectionRule::Initialize(tinyxml2::XMLElement* pRule)
 {
   m_name = XMLUtils::GetAttribute(pRule, "name");
   if (m_name.empty())
@@ -81,7 +82,7 @@ void CPlayerSelectionRule::Initialize(TiXmlElement* pRule)
 
   m_playerName = XMLUtils::GetAttribute(pRule, "player");
 
-  TiXmlElement* pSubRule = pRule->FirstChildElement("rule");
+  tinyxml2::XMLElement* pSubRule = pRule->FirstChildElement("rule");
   while (pSubRule)
   {
     vecSubRules.emplace_back(std::make_unique<CPlayerSelectionRule>(pSubRule));
@@ -125,12 +126,15 @@ void CPlayerSelectionRule::GetPlayers(const CFileItem& item, std::vector<std::st
     return;
   if (m_tInternetStream >= 0 && (m_tInternetStream > 0) != NETWORK::IsInternetStream(item))
     return;
-  if (m_tRemote >= 0 && (m_tRemote > 0) != NETWORK::IsRemote(item))
+  const std::string& dynPath{item.GetDynPath()};
+  if (m_tRemote >= 0 && (m_tRemote > 0) != URIUtils::IsRemote(dynPath))
     return;
 
-  if (m_tBD >= 0 && (m_tBD > 0) != (VIDEO::IsBDFile(item) && item.IsOnDVD()))
+  const bool isOpticalDisc{item.GetDriveType() == SourceType::OPTICAL_DISC};
+  if (m_tBD >= 0 &&
+      (m_tBD > 0) != (VIDEO::IsBDFile(item) && (URIUtils::IsOnDVD(dynPath) || isOpticalDisc)))
     return;
-  if (m_tDVD >= 0 && (m_tDVD > 0) != item.IsDVD())
+  if (m_tDVD >= 0 && (m_tDVD > 0) != (URIUtils::IsDVD(dynPath) || isOpticalDisc))
     return;
   if (m_tDVDFile >= 0 && (m_tDVDFile > 0) != VIDEO::IsDVDFile(item))
     return;

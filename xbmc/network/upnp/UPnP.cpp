@@ -26,7 +26,6 @@
 #include "profiles/ProfileManager.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
-#include "utils/ItemProperties.h"
 #include "utils/SystemInfo.h"
 #include "utils/TimeUtils.h"
 #include "utils/URIUtils.h"
@@ -170,15 +169,15 @@ public:
   // PLT_MediaBrowser methods
   bool OnMSAdded(PLT_DeviceDataReference& device) override
   {
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Sources, "OnAdded",
-                                                       CVariant{"upnp://"});
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::SourcesEvent{ANNOUNCEMENT::EVENT::SOURCES::Added{"upnp://"}});
 
     return PLT_SyncMediaBrowser::OnMSAdded(device);
   }
   void OnMSRemoved(PLT_DeviceDataReference& device) override
   {
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Sources, "OnRemoved",
-                                                       CVariant{"upnp://"});
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::SourcesEvent{ANNOUNCEMENT::EVENT::SOURCES::Removed{"upnp://"}});
 
     PLT_SyncMediaBrowser::OnMSRemoved(device);
   }
@@ -197,18 +196,14 @@ public:
     }
 
     m_logger->debug("notified container update {}", (const char*)path);
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Sources, "OnUpdated",
-                                                       CVariant{path.GetChars()});
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::SourcesEvent{ANNOUNCEMENT::EVENT::SOURCES::Updated{path.GetChars()}});
   }
 
   bool MarkWatched(const CFileItem& item, const bool watched)
   {
     if (watched)
-    {
-      CFileItem temp(item);
-      temp.SetProperty(KODI::ITEM::PROPERTY::ORIGINAL_LISTITEM_URL, item.GetPath());
-      return SaveFileState(temp, CBookmark(), watched);
-    }
+      return SaveFileState(item, CBookmark(), watched);
     else
     {
       m_logger->debug("Marking video item {} as watched", item.GetPath());
@@ -222,8 +217,8 @@ public:
 
   bool SaveFileState(const CFileItem& item, const CBookmark& bookmark, const bool updatePlayCount)
   {
-    std::string path = item.GetProperty(KODI::ITEM::PROPERTY::ORIGINAL_LISTITEM_URL).asString();
-    if (!item.HasVideoInfoTag() || path.empty())
+    const std::string& path{item.GetPath()};
+    if (!item.HasVideoInfoTag() || !URIUtils::IsUPnP(path))
     {
       return false;
     }
@@ -408,6 +403,16 @@ public:
     CHECK_USERDATA_RETURN(userdata);
     static_cast<PLT_MediaControllerDelegate*>(userdata)->OnSetAVTransportURIResult(res, device,
                                                                                    userdata);
+  }
+
+  void OnSetNextAVTransportURIResult(NPT_Result res,
+                                     PLT_DeviceDataReference& device,
+                                     void* userdata) override
+  {
+    NPT_AutoLock lock(g_UserDataLock);
+    CHECK_USERDATA_RETURN(userdata);
+    static_cast<PLT_MediaControllerDelegate*>(userdata)->OnSetNextAVTransportURIResult(res, device,
+                                                                                       userdata);
   }
 
   void OnSeekResult(NPT_Result res, PLT_DeviceDataReference& device, void* userdata) override

@@ -7,20 +7,29 @@
  */
 
 #if defined(TARGET_WINDOWS)
-#  include <windows.h>
+#include <windows.h>
+#include <winsock2.h>
+#else
+#include <netinet/in.h>
 #endif
 
 #include "PasswordManager.h"
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "filesystem/CurlFile.h"
+#include "filesystem/DAVDirectory.h"
+#include "filesystem/DAVFile.h"
+#include "filesystem/Directory.h"
 #include "filesystem/File.h"
+#include "filesystem/SpecialProtocol.h"
 #include "interfaces/json-rpc/JSONRPC.h"
 #include "network/DNSNameCache.h"
 #include "network/WebServer.h"
 #include "network/httprequesthandler/HTTPJsonRpcHandler.h"
 #include "network/httprequesthandler/HTTPVfsHandler.h"
 #include "settings/MediaSourceSettings.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 #include "test/TestUtils.h"
 #include "utils/JSONVariantParser.h"
 #include "utils/JSONVariantWriter.h"
@@ -28,12 +37,15 @@
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
 
+#include <atomic>
+#include <cstring>
 #include <errno.h>
 #include <memory>
 #include <stdlib.h>
 #include <string_view>
 
 #include <gtest/gtest.h>
+#include <microhttpd.h>
 
 using namespace XFILE;
 using KODI::MEDIA::MediaSection;
@@ -688,6 +700,150 @@ TEST_F(TestWebServer, CanNotGetNonExistingFile)
   ASSERT_FALSE(curl.Exists(CURL(GetUrlOfTestFile(("file_does_not_exist")))));
 }
 
+namespace
+{
+class CDavProbeServer
+{
+public:
+  explicit CDavProbeServer(unsigned int drops = 0, unsigned int status = MHD_HTTP_MULTI_STATUS)
+    : m_drops(drops),
+      m_status(status)
+  {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    m_daemon =
+        MHD_start_daemon(MHD_USE_INTERNAL_POLLING_THREAD, 0, nullptr, nullptr, &Handle, this,
+                         MHD_OPTION_SOCK_ADDR, reinterpret_cast<sockaddr*>(&address),
+                         MHD_OPTION_NOTIFY_CONNECTION, &NotifyConnection, this, MHD_OPTION_END);
+  }
+
+  ~CDavProbeServer()
+  {
+    if (m_daemon)
+      MHD_stop_daemon(m_daemon);
+  }
+
+  uint16_t Port() const
+  {
+    const auto* info =
+        m_daemon ? MHD_get_daemon_info(m_daemon, MHD_DAEMON_INFO_BIND_PORT) : nullptr;
+    return info ? info->port : 0;
+  }
+
+  CURL Url() const
+  {
+    // Keep DAV transfers out of the curl pool used by the 127.0.0.1 range tests.
+    return CURL{StringUtils::Format("dav://localhost:{}/dav/", Port())};
+  }
+
+  unsigned int Requests() const { return m_requests; }
+  unsigned int Connections() const { return m_connections; }
+  bool SawExpectedProbeHeaders() const { return m_expectedProbeHeaders; }
+
+private:
+  static void NotifyConnection(void* context,
+                               MHD_Connection*,
+                               void**,
+                               MHD_ConnectionNotificationCode code)
+  {
+    if (code == MHD_CONNECTION_NOTIFY_STARTED)
+      ++static_cast<CDavProbeServer*>(context)->m_connections;
+  }
+
+  static MHD_RESULT Handle(void* context,
+                           MHD_Connection* connection,
+                           const char*,
+                           const char* method,
+                           const char*,
+                           const char*,
+                           size_t*,
+                           void** request)
+  {
+    auto& server = *static_cast<CDavProbeServer*>(context);
+    if (!*request)
+    {
+      *request = context;
+      return MHD_YES;
+    }
+    const char* depth = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "Depth");
+    if (std::string_view{method} != "PROPFIND" || !depth || std::string_view{depth} != "0" ||
+        MHD_lookup_connection_value(connection, MHD_HEADER_KIND, MHD_HTTP_HEADER_RANGE))
+      server.m_expectedProbeHeaders = false;
+    if (++server.m_requests <= server.m_drops)
+      return MHD_NO;
+
+    constexpr std::string_view body =
+        "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/dav/</D:href>"
+        "</D:response></D:multistatus>";
+    auto* response = MHD_create_response_from_buffer(body.size(), const_cast<char*>(body.data()),
+                                                     MHD_RESPMEM_PERSISTENT);
+    if (!response)
+      return MHD_NO;
+    const auto result = MHD_queue_response(connection, server.m_status, response);
+    MHD_destroy_response(response);
+    return result;
+  }
+
+  MHD_Daemon* m_daemon{nullptr};
+  const unsigned int m_drops;
+  const unsigned int m_status;
+  std::atomic<unsigned int> m_requests{0};
+  std::atomic<unsigned int> m_connections{0};
+  std::atomic<bool> m_expectedProbeHeaders{true};
+};
+} // namespace
+
+TEST_F(TestWebServer, DavDirectoryExistsKeepsConnectionReusable)
+{
+  CDavProbeServer server;
+  ASSERT_NE(0, server.Port());
+  const CURL url = server.Url();
+
+  CDAVDirectory dav;
+  EXPECT_TRUE(dav.Exists(url));
+  EXPECT_TRUE(dav.Exists(url));
+  EXPECT_EQ(2u, server.Requests());
+  EXPECT_EQ(1u, server.Connections());
+  EXPECT_TRUE(server.SawExpectedProbeHeaders());
+}
+
+TEST_F(TestWebServer, DavDirectoryExistsRetriesEmptyReply)
+{
+  CDavProbeServer server{1};
+  ASSERT_NE(0, server.Port());
+  const CURL url = server.Url();
+
+  EXPECT_TRUE(CDAVDirectory().Exists(url));
+  EXPECT_EQ(2u, server.Requests());
+  EXPECT_EQ(2u, server.Connections());
+}
+
+TEST_F(TestWebServer, DavDirectoryExistsDoesNotRetryHttpErrors)
+{
+  for (const unsigned int status : {MHD_HTTP_NOT_FOUND, MHD_HTTP_METHOD_NOT_ALLOWED})
+  {
+    SCOPED_TRACE(status);
+    CDavProbeServer server{0, status};
+    ASSERT_NE(0, server.Port());
+    EXPECT_FALSE(CDAVDirectory().Exists(server.Url()));
+    EXPECT_EQ(1u, server.Requests());
+    EXPECT_TRUE(server.SawExpectedProbeHeaders());
+  }
+}
+
+TEST_F(TestWebServer, DavExecuteFailsWithoutResponse)
+{
+  CDavProbeServer server{1};
+  ASSERT_NE(0, server.Port());
+  const CURL url = server.Url();
+
+  CDAVFile dav;
+  dav.SetCustomRequest("MKCOL");
+  EXPECT_FALSE(dav.Execute(url));
+  EXPECT_EQ(1u, server.Requests());
+}
+
 TEST_F(TestWebServer, CanGetFile)
 {
   std::string result;
@@ -1181,4 +1337,70 @@ TEST_F(TestWebServerAuth, CanStatWithStoredCredentials)
   // CFile::Stat() has always applied the stored credentials, unlike the CCurlFile helpers above
   struct __stat64 buffer;
   ASSERT_EQ(0, CFile::Stat(CURL{GetUrlOfTestFile(TEST_FILES_RANGES)}, &buffer));
+}
+
+//! \brief Points debug.screenshotpath somewhere no media source covers.
+class TestWebServerScreenshots : public TestWebServer
+{
+protected:
+  void SetUp() override
+  {
+    TestWebServer::SetUp();
+
+    m_screenshotDir =
+        URIUtils::AddFileToFolder(CSpecialProtocol::TranslatePath("special://temp/"), "shots");
+    ASSERT_TRUE(CDirectory::Create(m_screenshotDir));
+    CServiceBroker::GetSettingsComponent()->GetSettings()->SetString(
+        CSettings::SETTING_DEBUG_SCREENSHOTPATH, m_screenshotDir);
+  }
+
+  void TearDown() override
+  {
+    CServiceBroker::GetSettingsComponent()->GetSettings()->SetString(
+        CSettings::SETTING_DEBUG_SCREENSHOTPATH, "");
+    CDirectory::RemoveRecursive(m_screenshotDir);
+
+    TestWebServer::TearDown();
+  }
+
+  //! \brief Writes a file and answers the /vfs URL of the special:// path
+  //!        GUI.TakeScreenshot would hand out for it.
+  std::string WriteFile(const std::string& directory, const std::string& specialPath)
+  {
+    CFile file;
+    EXPECT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(directory, m_name), true));
+    EXPECT_EQ(static_cast<ssize_t>(std::strlen(TEST_FILES_DATA)),
+              file.Write(TEST_FILES_DATA, std::strlen(TEST_FILES_DATA)));
+    file.Close();
+
+    return GetUrl(URIUtils::AddFileToFolder("vfs", CURL::Encode(specialPath)));
+  }
+
+  const std::string m_name{"screenshot00000.png"};
+  std::string m_screenshotDir;
+};
+
+TEST_F(TestWebServerScreenshots, CanGetAScreenshotNoMediaSourceCovers)
+{
+  const std::string url = WriteFile(m_screenshotDir, "special://screenshots/" + m_name);
+
+  CCurlFile curl;
+  std::string result;
+  ASSERT_TRUE(curl.Get(url, result));
+  EXPECT_STREQ(TEST_FILES_DATA, result.c_str());
+}
+
+TEST_F(TestWebServerScreenshots, CannotGetAFileTheScreenshotFolderOnlyLeadsTo)
+{
+  // a sibling of the screenshot folder: reachable through it, and not a screenshot
+  const std::string outside = CSpecialProtocol::TranslatePath("special://temp/");
+  const std::string path = "special://screenshots/../" + m_name;
+  const std::string url = WriteFile(outside, path);
+  ASSERT_TRUE(CFile::Exists(path)) << "the guard, not the file being absent, must refuse this";
+
+  CCurlFile curl;
+  std::string result;
+  EXPECT_FALSE(curl.Get(url, result));
+
+  CFile::Delete(URIUtils::AddFileToFolder(outside, m_name));
 }

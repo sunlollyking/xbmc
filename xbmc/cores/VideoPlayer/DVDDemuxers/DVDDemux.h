@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -262,6 +263,12 @@ public:
    */
   virtual bool SeekTime(double time, bool backwards = false, double* startpts = nullptr) = 0;
 
+  // False where SeekTime() can't succeed at all
+  virtual bool CanSeek() { return true; }
+
+  // Actual landing timestamp in DVD_TIME_BASE units, if known after the last seek.
+  virtual std::optional<double> GetSeekPosition() const { return std::nullopt; }
+
   /*
    * Seek to a specified chapter.
    * startpts can be updated to the point where display should start
@@ -375,6 +382,11 @@ public:
   virtual void SetVideoResolution(unsigned int width, unsigned int height) {}
 
   virtual bool IsStreaming() const { return false; }
+
+  /*
+   * Whether the packets tell if they are keyframes, see DemuxPacket::m_keyFrame
+   */
+  virtual bool ReportsKeyFrames() const { return false; }
 
   /*
   * return the id of the demuxer

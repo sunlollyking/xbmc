@@ -39,6 +39,7 @@
 #include "application/AppInboundProtocol.h"
 #include "application/AppParams.h"
 #include "application/ApplicationActionListeners.h"
+#include "application/ApplicationContentGeometry.h"
 #include "application/ApplicationMessageHandling.h"
 #include "application/ApplicationPlay.h"
 #include "application/ApplicationPlayer.h"
@@ -54,7 +55,7 @@
 #include "dialogs/GUIDialogKaiToast.h"
 #include "events/EventLog.h"
 #include "events/NotificationEvent.h"
-#include "language/LangInfo.h"
+#include "language/LanguageLoader.h"
 #ifdef HAVE_LIBBLURAY
 #include "filesystem/BlurayDiscCache.h"
 #endif
@@ -92,6 +93,7 @@
 #ifdef HAS_PYTHON
 #include "interfaces/python/XBPython.h"
 #endif
+#include "media/LibraryQuery.h"
 #include "messaging/ApplicationMessenger.h"
 #include "messaging/ThreadMessage.h"
 #include "messaging/helpers/DialogHelper.h"
@@ -110,12 +112,13 @@
 #include "network/upnp/UPnP.h"
 #endif
 #include "jobs/JobManager.h"
+#include "language/Language.h"
+#include "language/i18n/LanguageTable.h"
 #include "peripherals/Peripherals.h"
 #include "pictures/SlideShowDelegator.h"
 #include "platform/Environment.h"
 #include "playlists/PlayList.h"
 #include "playlists/PlayListFactory.h"
-#include "playlists/SmartPlayList.h"
 #include "powermanagement/PowerManager.h"
 #include "profiles/ProfileManager.h"
 #include "pvr/PVRManager.h"
@@ -136,10 +139,10 @@
 #include "speech/ISpeechRecognition.h"
 #include "storage/MediaManager.h"
 #include "utils/AlarmClock.h"
+#include "utils/AspectRatioVocabulary.h"
 #include "utils/CPUInfo.h"
 #include "utils/CharsetConverter.h"
 #include "utils/FileExtensionProvider.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/RegExp.h"
 #include "utils/Screenshot.h"
 #include "utils/StringUtils.h"
@@ -149,8 +152,11 @@
 #include "utils/Variant.h"
 #include "utils/log.h"
 #include "video/PlayerController.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoLibraryQueue.h"
 #include "video/dialogs/GUIDialogVideoBookmarks.h"
+#include "video/geometry/ContentGeometryScanner.h"
+#include "video/geometry/EffectiveGeometry.h"
 #ifdef TARGET_WINDOWS
 #include "win32util.h"
 #endif
@@ -177,6 +183,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #ifdef TARGET_WASM
 #include <emscripten.h>
@@ -232,6 +239,7 @@ CApplication::CApplication(void)
 
   // register application components
   RegisterComponent(std::make_shared<CApplicationActionListeners>(m_critSection));
+  RegisterComponent(std::make_shared<CApplicationContentGeometry>());
   RegisterComponent(std::make_shared<CApplicationPlayer>());
   RegisterComponent(std::make_shared<CApplicationPowerHandling>());
   RegisterComponent(std::make_shared<CApplicationSkinHandling>(this, this, m_bInitializing));
@@ -294,6 +302,12 @@ bool CApplication::Create()
   appMessenger->RegisterReceiver(&CServiceBroker::GetPlaylistPlayer());
   appMessenger->SetGUIThread(CThread::GetCurrentThreadId());
   appMessenger->SetProcessThread(CThread::GetCurrentThreadId());
+  appMessenger->SetMessageHandledCallback(
+      []
+      {
+        if (CGUIComponent* gui = CServiceBroker::GetGUI())
+          gui->GetInfoManager().PublishCurrentListItem();
+      });
 
   // copy required files
   CUtil::CopyUserDataIfNeeded("special://masterprofile/", "RssFeeds.xml");
@@ -472,6 +486,8 @@ bool CApplication::CreateGUI()
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   CServiceBroker::GetWinSystem()->SetWindowResolution(settings->GetInt(CSettings::SETTING_WINDOW_WIDTH), settings->GetInt(CSettings::SETTING_WINDOW_HEIGHT));
 
+  ApplyRasterSettings();
+
   if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_startFullScreen && CDisplaySettings::GetInstance().GetCurrentResolution() == RES_WINDOW)
   {
     // defer saving resolution after window was created
@@ -585,6 +601,15 @@ bool CApplication::Initialize()
       "special://xbmc/media/icon256x256.png", EventLevel::Basic)));
 
   m_ServiceManager->GetNetwork().WaitForNet();
+
+  KODI::UTILS::CAspectRatioVocabulary::Load();
+
+  // The raster was shaped before the viewer's own ratios were known
+  ApplyRasterSettings();
+
+  const auto contentGeometry = GetComponent<CApplicationContentGeometry>();
+  contentGeometry->RefreshOsdPlacement();
+  contentGeometry->RefreshAtRest();
 
   // initialize (and update as needed) our databases
   CDatabaseManager &databaseManager = m_ServiceManager->GetDatabaseManager();
@@ -815,6 +840,8 @@ bool CApplication::Initialize()
   CServiceBroker::GetRepositoryUpdater().Start();
   if (!profileManager->UsingLoginScreen())
     CServiceBroker::GetServiceAddons().Start();
+
+  VIDEO::GEOMETRY::CContentGeometryScanner::GetInstance().Sweep();
 
   CLog::Log(LOGINFO, "initialize done");
 
@@ -1156,14 +1183,9 @@ bool CApplication::OnAction(const CAction &action)
       // Mirror changes to GUI item
       CServiceBroker::GetGUI()->GetInfoManager().SetCurrentItem(*m_itemCurrentFile);
 
-      CVideoDatabase db;
-      if (db.Open())
-      {
-        db.SetVideoUserRating(m_itemCurrentFile->GetVideoInfoTag()->m_iDbId,
-                              m_itemCurrentFile->GetVideoInfoTag()->m_iUserRating,
-                              m_itemCurrentFile->GetVideoInfoTag()->GetMediaType());
-        db.Close();
-      }
+      VIDEO::LIBRARY::SetVideoUserRating(m_itemCurrentFile->GetVideoInfoTag()->m_iDbId,
+                                         m_itemCurrentFile->GetVideoInfoTag()->m_iUserRating,
+                                         m_itemCurrentFile->GetVideoInfoTag()->GetMediaType());
       // send a message to all windows to tell them to update the fileitem (eg playlistplayer, media windows)
       CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_ITEM, 0, m_itemCurrentFile);
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
@@ -1326,10 +1348,42 @@ void CApplication::UnlockFrameMoveGuard()
   m_frameMoveGuard.unlock();
 }
 
+void CApplication::UpdateDrawnPicture()
+{
+  CGraphicContext& context = CServiceBroker::GetWinSystem()->GetGfxContext();
+  const auto geometry = GetComponent<CApplicationContentGeometry>();
+
+  const bool playing = context.IsFullScreenVideo();
+  if (!playing && !m_drawnPictureLive)
+    return;
+
+  m_drawnPictureLive = playing;
+
+  VIDEO::GEOMETRY::DrawnGeometry drawn;
+  CRect source;
+  CRect video;
+  CRect view;
+  if (playing && GetComponent<CApplicationPlayer>()->GetRects(source, video, view))
+  {
+    drawn.picture =
+        VIDEO::GEOMETRY::PictureOnScreen(geometry->GetRenderInputs().geometry, source, video);
+    drawn.raster = context.GetRasterRect();
+  }
+
+  geometry->SetDrawn(drawn);
+
+  const bool confineToPicture =
+      geometry->OsdPlacementInForce() == VIDEO::GEOMETRY::OsdPlacement::Picture;
+  if (context.SetGuiContentRect(confineToPicture ? drawn.picture : CRect{}))
+    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+}
+
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
+
+  CServiceBroker::GetWinSystem()->PumpInputEvents();
   if (processEvents)
   {
     // currently we calculate the repeat time (ie time from last similar keypress) just global as fps
@@ -1359,11 +1413,13 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
       m_pInertialScrollingHandler->ProcessInertialScroll(frameTime);
       appPlayer->GetSeekHandler().FrameMove();
     }
+    // for ListItem labels read from other threads
+    CServiceBroker::GetGUI()->GetInfoManager().PublishCurrentListItem();
 
     // Open the door for external calls e.g python exactly here.
     // Window size can be between 2 and 10ms and depends on number of continuous requests
-    // Stop() has already released the guard; don't take it back on the way out
-    if (m_WaitingExternalCalls && !m_bStop)
+    // Stop() or StopServiceAddons() has already released the guard; don't take it back
+    if (m_WaitingExternalCalls && !m_bStop && !m_frameMoveGuardReleased)
     {
       CSingleExit ex(CServiceBroker::GetWinSystem()->GetGfxContext());
       m_frameMoveGuard.unlock();
@@ -1412,6 +1468,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_REFRESH_TIMER, 0, 0);
       m_guiRefreshTimer.Set(500ms);
     }
+
+    UpdateDrawnPicture();
 
     if (!m_bStop)
       CServiceBroker::GetGUI()->GetWindowManager().Process(CTimeUtils::GetFrameTime());
@@ -1568,7 +1626,8 @@ bool CApplication::Cleanup()
     //  are still allocated.
 
     CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Clear();
-    CLangCodeExpander::Clear();
+    KODI::LANGUAGE::I18N::CLanguageTable::GetInstance().Reset();
+    KODI::LANGUAGE::CLanguage::GetInstance().SetPack(nullptr);
     g_charsetConverter.clear();
     g_directoryCache.Clear();
     //CServiceBroker::GetInputManager().ClearKeymaps(); //! @todo
@@ -1653,6 +1712,19 @@ bool CApplication::Stop(int exitCode)
   CLog::Log(LOGINFO, "Stopping player");
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   appPlayer->ClosePlayer();
+  m_playerEvent.Set();
+
+  // the stop message is no longer processed, so notify its listeners here
+  static constexpr std::array playbackStopped{GUI_MSG_PLAYBACK_STOPPED, 0};
+  if (CGUIComponent* gui = CServiceBroker::GetGUI();
+      gui && gui->GetWindowManager().RemoveThreadMessageByMessageIds(playbackStopped.data()) > 0)
+  {
+    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::PlayerEvent{
+        ANNOUNCEMENT::EVENT::PLAYER::Stop{CurrentFileItemPtr(), false, std::nullopt}});
+#ifdef HAS_PYTHON
+    CServiceBroker::GetXBPython().OnPlayBackStopped();
+#endif
+  }
 
   {
     // close inbound port
@@ -1674,9 +1746,8 @@ bool CApplication::Stop(int exitCode)
   {
     m_frameMoveGuard.unlock();
 
-    CVariant vExitCode(CVariant::VariantTypeObject);
-    vExitCode["exitcode"] = exitCode;
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnQuit", vExitCode);
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::SystemEvent{ANNOUNCEMENT::EVENT::SYSTEM::Quit{exitCode}});
 
     // Abort any active screensaver
     GetComponent<CApplicationPowerHandling>()->WakeUpScreenSaverAndDPMS();
@@ -1714,12 +1785,12 @@ bool CApplication::Stop(int exitCode)
     m_ExitCode = exitCode;
     CLog::Log(LOGINFO, "Stopping all");
 
-    CScriptInvocationManager::GetInstance().NotifyAllScriptsAborting();
-
     // Stop scanning before the job manager is cancelled below
     // otherwise scans underway are not stopped
     CMusicLibraryQueue::GetInstance().CancelAllJobs();
     CVideoLibraryQueue::GetInstance().CancelAllJobs();
+
+    VIDEO::GEOMETRY::CContentGeometryScanner::GetInstance().StopSweep();
 
     // cancel any jobs from the jobmanager
     CServiceBroker::GetJobManager()->CancelJobs();
@@ -1727,6 +1798,12 @@ bool CApplication::Stop(int exitCode)
     CServiceBroker::GetAppMessenger()->Cleanup();
 
     m_ServiceManager->GetNetwork().NetworkMessage(CNetworkBase::SERVICES_DOWN, 0);
+
+#if defined(TARGET_ANDROID)
+    // Waits for calls from Java threads. After the messenger has stopped, so that they don't wait
+    // for this thread in turn.
+    CXBMCApp::SetKodiRunning(false);
+#endif
 
 #ifdef HAS_ZEROCONF
     if(CZeroconfBrowser::IsInstantiated())
@@ -1743,6 +1820,8 @@ bool CApplication::Stop(int exitCode)
 #if defined(TARGET_POSIX) && defined(HAS_FILESYSTEM_SMB)
     smb.Deinit();
 #endif
+
+    CScriptInvocationManager::GetInstance().NotifyAllScriptsAborting();
 
     // Stop services before unloading Python
     CServiceBroker::GetServiceAddons().Stop();
@@ -1815,15 +1894,15 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
     CUtil::GetRecursiveListing(item.GetPath(), items, "", DIR_FLAG_NO_FILE_DIRS);
     if (items.Size())
     {
-      PLAYLIST::CSmartPlaylist smartpl;
+      MEDIA::CLibraryQuery smartpl;
       //get name and type of smartplaylist, this will always succeed as GetDirectory also did this.
       smartpl.OpenAndReadName(item.GetURL());
       PLAYLIST::CPlayList playlist;
       playlist.Add(items);
       PLAYLIST::Id smartplPlaylistId = PLAYLIST::Id::TYPE_VIDEO;
 
-      if (smartpl.GetType() == "songs" || smartpl.GetType() == "albums" ||
-          smartpl.GetType() == "artists")
+      // Temporary: the playlist id from the query's type; the playlist rewrite removes this block
+      if (MEDIA::LIBRARY_QUERY::PlayListOf(smartpl.GetType()) == PLAYLIST::Audio)
         smartplPlaylistId = PLAYLIST::Id::TYPE_MUSIC;
 
       return ProcessAndStartPlaylist(smartpl.GetName(), playlist, smartplPlaylistId);
@@ -1898,6 +1977,8 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   const auto appPlayer{GetComponent<CApplicationPlayer>()};
   const auto stackHelper{GetComponent<CApplicationStackHelper>()};
 
+  m_cancelPlayback = false;
+
   if (!bRestart)
   {
     appPlayer->SetPlaySpeed(1);
@@ -1911,12 +1992,18 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
 
   using enum CApplicationPlay::GatherPlaybackDetailsResult;
 
+  const auto contentGeometry{GetComponent<CApplicationContentGeometry>()};
+
   CApplicationPlay appPlay{*stackHelper};
   if (const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart)};
       result == RESULT_ERROR)
+  {
+    contentGeometry->ClearPendingOverrides();
     return false;
+  }
   else if (result == RESULT_NO_PLAYLIST_SELECTED)
   {
+    contentGeometry->ClearPendingOverrides();
     m_cancelPlayback = true;
     return true; // Special case; not to be treated as error.
   }
@@ -1925,7 +2012,10 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   //! @todo Shouldn't disc stubs also be handled via appPlayer->OpenFile()?
   const CFileItem& resolvedItem{appPlay.GetResolvedItem()};
   if (VIDEO::IsDiscStub(resolvedItem))
+  {
+    contentGeometry->ClearPendingOverrides();
     return CServiceBroker::GetMediaManager().playStubFile(resolvedItem);
+  }
 
   // Reset VideoStartWindowed as it's a temp setting
   CMediaSettings::GetInstance().SetMediaStartWindowed(false);
@@ -1949,8 +2039,19 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
       dMsgCount > 0)
     CLog::LogF(LOGDEBUG, "Ignored {} playback thread messages", dMsgCount);
 
+  auto& geometryScanner{VIDEO::GEOMETRY::CContentGeometryScanner::GetInstance()};
+  geometryScanner.SetOpeningForPlayback(true);
+
+  VIDEO::GEOMETRY::MeasureContentGeometryBeforePlaybackBlocking(resolvedItem);
+
+  // The music can have queued its next song while this file was resolved
+  if (!bRestart)
+    m_nextPlaylistItem = -1;
+
   appPlayer->OpenFile(resolvedItem, appPlay.GetPlayerOptions(),
                       m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(), *this);
+
+  geometryScanner.SetOpeningForPlayback(false);
 
   const auto appVolume{GetComponent<CApplicationVolumeHandling>()};
   appPlayer->SetVolume(appVolume->GetVolumeRatio());
@@ -1977,6 +2078,11 @@ void CApplication::PlaybackCleanup()
     CGUIComponent *gui = CServiceBroker::GetGUI();
     if (gui)
       CServiceBroker::GetGUI()->GetAudioManager().Enable(true);
+
+    // The playlist player is yet to be told of the stop handled here, which isn't that of the file
+    // opened now
+    if (appPlayer->HasNextItem())
+      CServiceBroker::GetPlaylistPlayer().ResetPlaybackStarted();
     appPlayer->OpenNext(m_ServiceManager->GetPlayerCoreFactory());
   }
 
@@ -2044,6 +2150,16 @@ bool CApplication::IsFullScreen()
          CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_SLIDESHOW;
 }
 
+void CApplication::StopServiceAddons()
+{
+  // a service waiting on the GUI only sees the request to stop once it gets in
+  CSingleExit exitGfx(CServiceBroker::GetWinSystem()->GetGfxContext());
+  CSingleExit exitFrameMove(m_frameMoveGuard);
+  const bool wasReleased = std::exchange(m_frameMoveGuardReleased, true);
+  CServiceBroker::GetServiceAddons().Stop();
+  m_frameMoveGuardReleased = wasReleased;
+}
+
 void CApplication::StopPlaying()
 {
   CGUIComponent *gui = CServiceBroker::GetGUI();
@@ -2051,7 +2167,8 @@ void CApplication::StopPlaying()
   if (gui)
   {
     const auto appPlayer = GetComponent<CApplicationPlayer>();
-    if (appPlayer->IsPlaying())
+    const bool hasNextItem{appPlayer->HasNextItem()};
+    if (appPlayer->IsPlaying() || hasNextItem)
     {
       {
         // let script threads into the GUI while we close, or they can deadlock us
@@ -2070,6 +2187,13 @@ void CApplication::StopPlaying()
         gui->GetWindowManager().PreviousWindow();
 
       g_partyModeManager.Disable();
+
+      // The file that waited never starts, so the playlist player doesn't take the stop for its own
+      if (hasNextItem)
+      {
+        CServiceBroker::GetPlaylistPlayer().Reset();
+        CServiceBroker::GetPlaylistPlayer().SetCurrentPlaylist(PLAYLIST::Id::TYPE_NONE);
+      }
     }
   }
 }
@@ -2227,8 +2351,8 @@ void CApplication::Process()
 
   {
     // Allow processing of script threads to let them shut down properly.
-    // Stop() has already released the guard; don't take it back on the way out
-    const bool releaseGuard = !m_bStop;
+    // Stop() or StopServiceAddons() has already released the guard; don't take it back
+    const bool releaseGuard = !m_bStop && !m_frameMoveGuardReleased;
     CSingleExit ex(CServiceBroker::GetWinSystem()->GetGfxContext());
     if (releaseGuard)
       m_frameMoveGuard.unlock();
@@ -2308,6 +2432,9 @@ void CApplication::ProcessSlow()
 #ifdef TARGET_ANDROID
   // Pass the slow loop to droid
   CXBMCApp::Get().ProcessSlow();
+  // It can run Kodi's loop, which may have stopped Kodi
+  if (m_bStop)
+    return;
 #endif
 
   // check for any idle curl connections
@@ -2688,16 +2815,7 @@ bool CApplication::SetLanguage(const std::string &strLanguage)
 
 bool CApplication::LoadLanguage(bool reload)
 {
-  // load the configured language
-  if (!g_langInfo.SetLanguage("", reload))
-    return false;
-
-  // set the proper audio and subtitle languages
-  const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  g_langInfo.SetAudioLanguage(settings->GetString(CSettings::SETTING_LOCALE_AUDIOLANGUAGE));
-  g_langInfo.SetSubtitleLanguage(settings->GetString(CSettings::SETTING_LOCALE_SUBTITLELANGUAGE));
-
-  return true;
+  return KODI::LANGUAGE::CLanguageLoader::GetInstance().Load("", reload);
 }
 
 void CApplication::SetLoggingIn(bool switchingProfiles)

@@ -21,7 +21,11 @@ else ifeq ($(CPU), $(filter $(CPU), arm aarch64))
 endif
 
 ifeq ($(RENDER_SYSTEM),gles)
-  MESA_EXTRA=-Dplatforms=wayland
+  ifneq (,$(findstring wayland,$(TARGET_PLATFORM)))
+    MESA_EXTRA=-Dplatforms=wayland
+  else
+    MESA_EXTRA=-Dplatforms=
+  endif
 endif
 
 # configuration settings
@@ -89,7 +93,7 @@ $(LIBDYLIB): .configured-$(PLATFORM)
 	touch $@
 
 clean:
-	$(MAKE) -C $(PLATFORM) clean
+	$(NATIVEPREFIX)/bin/ninja -C $(PLATFORM)/build clean
 	rm -f .installed-$(PLATFORM) .configured-$(PLATFORM)
 
 distclean:

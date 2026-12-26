@@ -31,6 +31,7 @@
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "video/VideoDatabase.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoManagerTypes.h"
 #include "video/VideoUtils.h"
 
@@ -2122,8 +2123,8 @@ void AddStreamDetails(const StreamDetailsProvider& getStreamDetails,
 
   if (episodeDuration > 0ms)
   {
-    item.GetVideoInfoTag()->m_streamDetails.SetVideoDuration(
-        0, static_cast<int>(episodeDuration.count() / 1000));
+    item.GetVideoInfoTag()->m_streamDetails.SetAllVideoDurations(
+        static_cast<int>(episodeDuration.count() / 1000));
   }
 }
 } // namespace
@@ -2466,7 +2467,7 @@ void LogMoviePlaylist(std::string_view prefix, const PlaylistInformation& playli
           std::chrono::duration_cast<std::chrono::seconds>(playlist.duration).count())),
       playlist.chapters.size(), playlist.clips.size(), playlist.languages,
       fmt::join(playlist.pgStreams | std::views::transform([](const auto& stream)
-                                                           { return stream.language.AsBcp47(); }),
+                                                           { return stream.language.ToString(); }),
                 ","));
 }
 
@@ -2509,9 +2510,10 @@ void InitialiseMoviePlaylistSearch(std::vector<PlaylistInformation>& playlists,
   LogMoviePlaylists("Candidate -", playlists);
 }
 
-//! \brief The sorted durations of a playlist's clips, or none at all if any of them is unknown.
-std::vector<std::chrono::milliseconds> GetSortedClipDurations(const PlaylistInformation& playlist,
-                                                              const ClipMap& clips)
+//! \brief The durations of a playlist's clips in the order it plays them, or none at all if any of
+//! them is unknown.
+std::vector<std::chrono::milliseconds> GetClipDurations(const PlaylistInformation& playlist,
+                                                        const ClipMap& clips)
 {
   std::vector<std::chrono::milliseconds> durations;
   durations.reserve(playlist.clips.size());
@@ -2522,6 +2524,14 @@ std::vector<std::chrono::milliseconds> GetSortedClipDurations(const PlaylistInfo
       return {};
     durations.emplace_back(it->second.duration);
   }
+  return durations;
+}
+
+//! \brief The sorted durations of a playlist's clips, or none at all if any of them is unknown.
+std::vector<std::chrono::milliseconds> GetSortedClipDurations(const PlaylistInformation& playlist,
+                                                              const ClipMap& clips)
+{
+  std::vector<std::chrono::milliseconds> durations{GetClipDurations(playlist, clips)};
   std::ranges::sort(durations);
   return durations;
 }
@@ -2603,7 +2613,8 @@ const PlaylistInformation& GetBestMoviePlaylist(const std::vector<PlaylistInform
   return *best;
 }
 
-bool IsRicherPresentation(const PlaylistInformation& a, const PlaylistInformation& b)
+//! \brief Whether a presents the content more fully than b, or nothing when neither does.
+std::optional<bool> IsRicherPresentation(const PlaylistInformation& a, const PlaylistInformation& b)
 {
   // Streams a picture-in-picture copy adds go with the secondary video, which Kodi does not play
   if (IsPictureInPicturePresentation(a) != IsPictureInPicturePresentation(b))
@@ -2616,7 +2627,94 @@ bool IsRicherPresentation(const PlaylistInformation& a, const PlaylistInformatio
     return a.chapters.size() > b.chapters.size();
   if (a.hasDolbyVision != b.hasDolbyVision)
     return a.hasDolbyVision;
-  return a.playlist < b.playlist;
+  return std::nullopt;
+}
+
+/*!
+ * \brief How a playlist stands among the copies of the movie a disc holds.
+ *
+ * A disc hiding the movie among copies that play its clips in other orders (see IsSamePresentation)
+ * can also hide it among copies in its own order that swap some of its clips for substitutes. The
+ * timestamps of the clips tell the first from the movie (see PlaylistInformation::continuousJoins)
+ * but not the second, whose substitutes are given those of the clips they replace. The substitutes
+ * are used by few other copies (eg. Dirty Dancing (1987) UHD, whose movie is playlist 706 and whose
+ * substitutes are each used by 4 copies, against at least 178 for the clips they replace).
+ *
+ * Copies all playing the clips in one order are no such decoys, even where each has its own copies
+ * of some clips: they are versions of the movie (eg. Hoppers (2026), whose playlists 800 to 804
+ * differ only in such clips), and how many playlists use those says nothing of which is the movie.
+ */
+struct CopyStanding
+{
+  //! Whether another copy of its presentation plays the clips in another order
+  bool shuffled{false};
+  //! The fewest playlists any one of its clips is used by
+  size_t leastClipUse{0};
+};
+
+std::vector<CopyStanding> GetCopyStandings(
+    const std::vector<PlaylistInformation>& playlists,
+    const ClipMap& clips,
+    const std::vector<std::vector<std::chrono::milliseconds>>& sortedClipDurations)
+{
+  std::vector<std::vector<std::chrono::milliseconds>> orders;
+  orders.reserve(playlists.size());
+  std::ranges::transform(playlists, std::back_inserter(orders),
+                         [&clips](const PlaylistInformation& playlist)
+                         { return GetClipDurations(playlist, clips); });
+
+  const auto clipUse{[&clips](unsigned int clip)
+                     {
+                       const auto it{clips.find(clip)};
+                       return it == clips.end() ? size_t{0} : it->second.playlists.size();
+                     }};
+
+  std::vector<CopyStanding> standings(playlists.size());
+  for (size_t i = 0; i < playlists.size(); ++i)
+  {
+    if (!playlists[i].clips.empty())
+      standings[i].leastClipUse =
+          std::ranges::min(playlists[i].clips | std::views::transform(clipUse));
+
+    for (size_t j = i + 1; j < playlists.size(); ++j)
+    {
+      if (orders[i] != orders[j] && IsSamePresentation(playlists[i], sortedClipDurations[i],
+                                                       playlists[j], sortedClipDurations[j]))
+      {
+        standings[i].shuffled = true;
+        standings[j].shuffled = true;
+      }
+    }
+  }
+  return standings;
+}
+
+/*!
+ * \brief Which of two copies of the same presentation to keep, and why.
+ *
+ * The fuller presentation is kept. Of shuffled copies presenting the content as fully, the one with
+ * more clips following on from the one before and then the one whose clips more playlists use (see
+ * CopyStanding). Otherwise the lowest numbered.
+ *
+ * \return whether to keep a, and the reason the other copy is rejected for
+ */
+std::pair<bool, std::string_view> ChooseCopy(const PlaylistInformation& a,
+                                             const CopyStanding& aStanding,
+                                             const PlaylistInformation& b,
+                                             const CopyStanding& bStanding)
+{
+  if (const std::optional<bool> richer{IsRicherPresentation(a, b)})
+    return {*richer, "presents the same content more fully"};
+  if (aStanding.shuffled || bStanding.shuffled)
+  {
+    if (a.continuousJoins != b.continuousJoins)
+      return {a.continuousJoins > b.continuousJoins,
+              "presents the same content with more clips following on from the one before"};
+    if (aStanding.leastClipUse != bStanding.leastClipUse)
+      return {aStanding.leastClipUse > bStanding.leastClipUse,
+              "presents the same content from clips more playlists use"};
+  }
+  return {a.playlist < b.playlist, "presents the same content as fully"};
 }
 
 //! \brief Whether a search wants one of each presentation or every playlist the disc holds
@@ -2631,7 +2729,9 @@ enum class Duplicates : uint8_t
  *
  * Discs present the same content through several playlists both to expose different sets of streams
  * (eg. 28 Days Later) and to hide the movie among copies of itself (eg. John Wick: Chapter 3 -
- * Parabellum (2019), which holds 385 copies). Only one of each set of copies is a candidate.
+ * Parabellum (2019), which holds 385 copies). Only one of each set of copies is a candidate, unless
+ * another presents a stream it does not (eg. Superman (2025), whose playlist 801 adds a Japanese dub
+ * to those of 800), as playback offers only the streams of the playlist played.
  *
  * The playlist the disc names as the main one (from disc.inf) is always the copy kept, as the rest
  * of the search identifies the movie by it.
@@ -2649,6 +2749,7 @@ void RemoveDuplicateMoviePlaylists(std::vector<PlaylistInformation>& playlists,
   std::ranges::transform(playlists, std::back_inserter(clipDurations),
                          [&clips](const PlaylistInformation& playlist)
                          { return GetSortedClipDurations(playlist, clips); });
+  const std::vector<CopyStanding> standings{GetCopyStandings(playlists, clips, clipDurations)};
 
   std::unordered_set<unsigned int> duplicatePlaylists;
   for (size_t i = 0; i + 1 < playlists.size(); ++i)
@@ -2666,16 +2767,25 @@ void RemoveDuplicateMoviePlaylists(std::vector<PlaylistInformation>& playlists,
       // content
       const bool firstIsMain{std::cmp_equal(playlists[i].playlist, mainPlaylist)};
       const bool secondIsMain{std::cmp_equal(playlists[j].playlist, mainPlaylist)};
-      const bool keepFirst{firstIsMain ||
-                           (!secondIsMain && IsRicherPresentation(playlists[i], playlists[j]))};
+      const auto [keepFirst, reason] =
+          firstIsMain || secondIsMain
+              ? std::pair{firstIsMain, std::string_view{}}
+              : ChooseCopy(playlists[i], standings[i], playlists[j], standings[j]);
       const PlaylistInformation& duplicate{keepFirst ? playlists[j] : playlists[i]};
       const PlaylistInformation& kept{keepFirst ? playlists[i] : playlists[j]};
       const bool keptIsMain{keepFirst ? firstIsMain : secondIsMain};
+      if (!std::ranges::includes(kept.presentedStreams, duplicate.presentedStreams))
+      {
+        LogMoviePlaylist(
+            StringUtils::Format("Kept (presents streams playlist {} does not) -", kept.playlist),
+            duplicate);
+        continue;
+      }
+
       LogMoviePlaylist(
-          StringUtils::Format(keptIsMain
-                                  ? "Rejected (main playlist {} presents the same content) -"
-                                  : "Rejected (playlist {} presents the same content as fully) -",
-                              kept.playlist),
+          keptIsMain ? StringUtils::Format(
+                           "Rejected (main playlist {} presents the same content) -", kept.playlist)
+                     : StringUtils::Format("Rejected (playlist {} {}) -", kept.playlist, reason),
           duplicate);
       duplicatePlaylists.emplace(duplicate.playlist);
 
@@ -2849,8 +2959,8 @@ void EndMoviePlaylistSearch(const std::vector<PlaylistInformation>& playlists)
  *
  * The audio and presentation graphic streams the playlist flags as its defaults - audio stream
  * number 1 and presentation graphic stream number 1 of its longest play item - shown as
- * "eng | jpn". A playlist that flags no default, or whose default names no language,
- * contributes nothing.
+ * "English Audio | Japanese Subtitles". A playlist that flags no default, or whose default names
+ * no language, contributes nothing.
  *
  * The flag is read rather than the first stream taken, so that this agrees with the stream
  * VideoPlayer is told is the default even where the two would otherwise differ - a playlist
@@ -2861,14 +2971,21 @@ std::string GetDefaultStreamLanguages(const PlaylistInformation& information)
   const auto isDefault{[](const auto& stream)
                        { return (stream.flags & StreamFlags::FLAG_DEFAULT) != 0; }};
 
+  auto& localizeStrings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
+
+  // A person reads this to tell one playlist from another, so the languages are named rather than
+  // coded. The language alone, without whatever a subtag qualifies it with, keeps the list narrow
+  // enough to read.
   std::vector<std::string> languages;
   if (const auto audio{std::ranges::find_if(information.audioStreams, isDefault)};
-      audio != information.audioStreams.cend() && !audio->language.IsEmpty())
-    languages.emplace_back(audio->language.AsIso6392B());
+      audio != information.audioStreams.cend() && !audio->language.IsUndetermined())
+    languages.emplace_back(StringUtils::Format(localizeStrings.Get(40867) /* {} Audio */,
+                                               audio->language.ToEnglishLanguageName()));
 
   if (const auto pg{std::ranges::find_if(information.pgStreams, isDefault)};
-      pg != information.pgStreams.cend() && !pg->language.IsEmpty())
-    languages.emplace_back(pg->language.AsIso6392B());
+      pg != information.pgStreams.cend() && !pg->language.IsUndetermined())
+    languages.emplace_back(StringUtils::Format(localizeStrings.Get(40868) /* {} Subtitles */,
+                                               pg->language.ToEnglishLanguageName()));
 
   return StringUtils::Join(languages, " | ");
 }
@@ -3534,8 +3651,8 @@ void CDiscDirectoryHelper::ApplyPlaylistHintsToMovie(const CURL& url,
   // Every version wanted: the disc may hold an edition under a name the convention does not
   // recognise, so what the heuristics found follows what the disc names. Not what the disc says
   // is something else, as an extra can be long enough to pass for a version, and not another
-  // copy of a presentation the disc has named, which the named one stands for. Those items
-  // already carry their stream details.
+  // copy of a presentation the disc has named, which the named one stands for unless the copy
+  // presents a stream it does not. Those items already carry their stream details.
   if (job == GetTitle::MAIN)
   {
     const PlaylistHintMap& hints{m_hints->GetHints()};
@@ -3570,15 +3687,17 @@ void CDiscDirectoryHelper::ApplyPlaylistHintsToMovie(const CURL& url,
       bool named{false};
       for (size_t i = 0; i < selected.size() && !named; ++i)
       {
-        named =
-            selected[i].playlist == playlist ||
-            IsSamePresentation(selected[i], selectedClipDurations[i], information, clipDurations);
+        named = selected[i].playlist == playlist ||
+                (IsSamePresentation(selected[i], selectedClipDurations[i], information,
+                                    clipDurations) &&
+                 std::ranges::includes(selected[i].presentedStreams, information.presentedStreams));
       }
       if (!named)
         chosen.Add(item);
     }
 
-    // The disc.inf main title leads, in place of any other copy of its presentation
+    // The disc.inf main title leads, in place of any other copy of its presentation presenting
+    // only streams it does
     if (haveMain)
     {
       const PlaylistInformation& mainInformation{
@@ -3590,8 +3709,9 @@ void CDiscDirectoryHelper::ApplyPlaylistHintsToMovie(const CURL& url,
         const PlaylistInformation& information{playlistMap.at(
             chosen[i]->GetProperty(KODI::ITEM::PROPERTY::BLURAY_PLAYLIST).asUnsignedInteger32())};
         if (information.playlist == mainInformation.playlist ||
-            IsSamePresentation(mainInformation, mainClipDurations, information,
-                               GetSortedClipDurations(information, clips)))
+            (IsSamePresentation(mainInformation, mainClipDurations, information,
+                                GetSortedClipDurations(information, clips)) &&
+             std::ranges::includes(mainInformation.presentedStreams, information.presentedStreams)))
           chosen.Remove(i);
       }
       chosen.AddFront(*mainItem, 0);
@@ -4029,14 +4149,8 @@ void CDiscDirectoryHelper::AddRootOptions(const CURL& url,
 
 std::vector<CVideoInfoTag> CDiscDirectoryHelper::GetEpisodesOnDisc(const CURL& url)
 {
-  CVideoDatabase database;
-  if (!database.Open())
-  {
-    CLog::LogF(LOGERROR, "Failed to open video database");
-    return {};
-  }
   std::vector<CVideoInfoTag> episodesOnDisc;
-  database.GetEpisodesByBlurayPath(url.Get(), episodesOnDisc);
+  KODI::VIDEO::LIBRARY::GetEpisodesByBlurayPath(url.Get(), episodesOnDisc);
   std::ranges::sort(episodesOnDisc,
                     [](const CVideoInfoTag& i, const CVideoInfoTag& j)
                     {
@@ -4051,7 +4165,7 @@ namespace
 {
 //! \brief Show which playlists are already allocated (and to what)
 void LabelUsedPlaylists(CFileItemList& items,
-                        const std::vector<CVideoDatabase::PlaylistInfo>& usedPlaylists)
+                        const std::vector<KODI::VIDEO::DiscPlaylist>& usedPlaylists)
 {
   for (const auto& item : items)
   {
@@ -4061,9 +4175,8 @@ void LabelUsedPlaylists(CFileItemList& items,
 
     // Several episodes can share one playlist, and choosing it detaches all of them, so all of
     // them are named
-    auto owners{usedPlaylists |
-                std::views::filter([playlist](const CVideoDatabase::PlaylistInfo& used)
-                                   { return used.playlist == playlist; })};
+    auto owners{usedPlaylists | std::views::filter([playlist](const KODI::VIDEO::DiscPlaylist& used)
+                                                   { return used.playlist == playlist; })};
     if (std::ranges::distance(owners) == 0)
       continue;
 
@@ -4072,7 +4185,7 @@ void LabelUsedPlaylists(CFileItemList& items,
     // An episode names itself, where a movie's asset is one of a known few and is named here so
     // that it can be translated as a whole phrase
     std::string label;
-    if (const CVideoDatabase::PlaylistInfo & first{*owners.begin()};
+    if (const KODI::VIDEO::DiscPlaylist& first{*owners.begin()};
         first.mediaType == VideoDbContentType::MOVIES)
     {
       if (first.itemType == VideoAssetType::EXTRA)
@@ -4083,7 +4196,7 @@ void LabelUsedPlaylists(CFileItemList& items,
     else
     {
       std::vector<std::string> titles;
-      for (const CVideoDatabase::PlaylistInfo& owner : owners)
+      for (const KODI::VIDEO::DiscPlaylist& owner : owners)
         titles.emplace_back(owner.title);
       std::ranges::sort(titles);
       label = StringUtils::Format(strings.Get(25021), StringUtils::Join(titles, ", "));
@@ -4153,15 +4266,14 @@ void ApplyPlaylistDetails(CFileItem& item,
       // prefers the streamdetails duration, so a playlist duration that cannot be the episode's
       // has to be replaced there too, not just left out of the one set below.
       if (playlistDuration == PlaylistDuration::WHOLE_PLAYLIST && !discDurationDescribesItem)
-        tag->m_streamDetails.SetVideoDuration(0, static_cast<int>(scrapedDuration));
+        tag->m_streamDetails.SetAllVideoDurations(static_cast<int>(scrapedDuration));
     }
 
     // Episode bookmarks. One already set was given explicitly - by an nfo, or by the user - where
     // this one is derived from the disc, so only an absent one is filled in. CBookmark records no
     // source of its own, unlike the streamdetails above.
-    if (const CBookmark & bookmark{playlistTag->m_EpBookmark};
-        bookmark.IsSet() && !tag->m_EpBookmark.IsSet())
-      tag->m_EpBookmark = bookmark;
+    if (playlistTag->HasEpisodeBookmark() && !tag->HasEpisodeBookmark())
+      tag->m_EpBookmark = playlistTag->m_EpBookmark;
 
     if (discDurationDescribesItem)
       tag->SetDuration(static_cast<int>(discDuration));
@@ -4246,13 +4358,7 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
   }
 
   // Get playlists that are already used (to avoid duplicates in file table)
-  std::vector<CVideoDatabase::PlaylistInfo> usedPlaylists{};
-  CVideoDatabase database;
-  if (!database.Open())
-  {
-    CLog::LogF(LOGERROR, "Failed to open video database");
-    return false;
-  }
+  std::vector<KODI::VIDEO::DiscPlaylist> usedPlaylists{};
 
   // Add what the scraper knows to the bluray:// url, as CBlurayDirectory needs it to work out
   // which playlist an episode is. The duration narrows the candidates; the title is the only
@@ -4321,14 +4427,14 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
       // Playlists used by other items are only of interest if this choice will be saved, as
       // choosing one of them reassigns the item it belongs to. The version manager saves its
       // (version typed) items itself, but only when it asked for the selection.
-      std::vector<CVideoDatabase::PlaylistInfo> reusablePlaylists;
+      std::vector<KODI::VIDEO::DiscPlaylist> reusablePlaylists;
       if (KODI::VIDEO::UTILS::CanSaveDiscPlaylist(item) ||
           (item.HasVideoInfoTag() &&
            item.GetVideoInfoTag()->GetMediaType() == KODI::MEDIA::TYPE::VIDEO_VERSION &&
            item.GetProperty(KODI::ITEM::PROPERTY::FORCE_PLAYLIST_SELECTION).asBoolean(false)))
       {
-        usedPlaylists =
-            database.GetPlaylistsByPath(URIUtils::GetBlurayPlaylistPath(item.GetDynPath()));
+        usedPlaylists = KODI::VIDEO::LIBRARY::GetPlaylistsByPath(
+            URIUtils::GetBlurayPlaylistPath(item.GetDynPath()));
 
         // The playlist this item already uses is labelled like any other, but choosing it again
         // is no change and must not go through the reassignment
@@ -4337,7 +4443,7 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
             regex.RegFind(item.GetDynPath()) != -1)
         {
           const int playlist{std::stoi(regex.GetMatch(1))};
-          std::erase_if(reusablePlaylists, [&playlist](const CVideoDatabase::PlaylistInfo& p)
+          std::erase_if(reusablePlaylists, [&playlist](const KODI::VIDEO::DiscPlaylist& p)
                         { return p.playlist == playlist; });
         }
       }
@@ -4403,7 +4509,7 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
                     {
                       auto newItem{std::make_shared<CFileItem>(originalItem)};
                       ApplyPlaylistDetails(*newItem, selectedItem);
-                      newItem->SetProperty(KODI::ITEM::PROPERTY::ORIGINAL_LISTITEM_URL,
+                      newItem->SetProperty(KODI::ITEM::PROPERTY::UNRESOLVED_PATH,
                                            originalItem.GetDynPath());
                       return newItem;
                     }};

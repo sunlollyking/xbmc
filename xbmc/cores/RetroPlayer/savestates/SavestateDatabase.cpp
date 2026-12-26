@@ -141,13 +141,13 @@ bool CSavestateDatabase::GetSavestatesNav(CFileItemList& items,
 
   if (!gameClient.empty())
   {
-    for (int i = items.Size() - 1; i >= 0; i--)
-    {
-      std::unique_ptr<ISavestate> save = AllocateSavestate();
-      GetSavestate(items[i]->GetPath(), *save);
-      if (save->GameClientID() != gameClient)
-        items.Remove(i);
-    }
+    erase_if(items,
+             [this, &gameClient](const std::shared_ptr<CFileItem>& item)
+             {
+               std::unique_ptr<ISavestate> save = AllocateSavestate();
+               GetSavestate(item->GetPath(), *save);
+               return save->GameClientID() != gameClient;
+             });
   }
 
   for (int i = 0; i < items.Size(); i++)
@@ -189,7 +189,6 @@ void CSavestateDatabase::GetSavestateItem(const ISavestate& savestate,
 
   item.SetLabel(label);
   item.SetLabel2(label2);
-  item.SetPath(savestatePath);
   // Overwriting a savestate rewrites its thumbnail at the same path, so the
   // time it was made is part of the image's URL. Otherwise the GUI keeps
   // showing the image it already has for that path.
