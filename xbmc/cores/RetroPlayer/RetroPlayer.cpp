@@ -37,7 +37,6 @@
 #include "games/addons/cheevos/GameClientCheevos.h"
 #include "games/addons/disc/GameClientDiscs.h"
 #include "games/addons/input/GameClientInput.h"
-#include "games/database/GameDatabase.h"
 #include "games/tags/GameInfoTag.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -50,8 +49,8 @@
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/AdvancedSettings.h"
-#include "settings/MediaSettings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
@@ -75,22 +74,6 @@ CRetroPlayer::~CRetroPlayer()
 {
   CServiceBroker::GetWinSystem()->UnregisterRenderLoop(this);
   CloseFile();
-}
-
-std::string CRetroPlayer::GetBezelForGame(const CFileItem& item)
-{
-  std::string bezel = item.GetArt("bezel");
-  if (!bezel.empty())
-    return bezel;
-
-  GAME::CGameDatabase db;
-  if (!db.Open())
-    return "";
-
-  const int idGame = db.GetGameIdByFile(item.GetDynPath());
-  if (idGame <= 0)
-    return "";
-
 }
 
 bool CRetroPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
@@ -159,7 +142,7 @@ bool CRetroPlayer::Open(const CFileItem& file, const CPlayerOptions& options)
   m_renderManager = std::make_unique<CRPRenderManager>(*m_processInfo);
 
   if (!bStandalone)
-    m_renderManager->SetBezel(GetBezelForGame(fileCopy));
+    m_renderManager->SetBezel(GAME::CGameUtils::GetBezel(fileCopy));
 
   std::unique_lock lock(m_mutex);
 
@@ -239,7 +222,8 @@ bool CRetroPlayer::Open(const CFileItem& file, const CPlayerOptions& options)
       m_gameClient->Unload();
     m_gameClient.reset();
     m_streamManager.reset();
-    m_processInfo->GetDisplayPacing().SetRefreshRateSource({});
+    if (m_processInfo)
+      m_processInfo->GetDisplayPacing().SetRefreshRateSource({});
     m_displayClock.reset();
   }
 
@@ -261,6 +245,8 @@ bool CRetroPlayer::CloseFile(bool reopen /* = false */)
   m_playbackControl.reset();
 
   std::unique_lock lock(m_mutex);
+
+  const bool unloadingClient = static_cast<bool>(m_gameClient);
 
   if (m_playback)
     m_playback->Quiesce();
@@ -308,8 +294,14 @@ bool CRetroPlayer::CloseFile(bool reopen /* = false */)
   }
   m_processInfo.reset();
   m_displayClock.reset();
+
   CLog::Log(LOGDEBUG, "RetroPlayer[PLAYER]: Playback stopped");
   m_callback.OnPlayBackStopped();
+
+  // The game client freed most of its memory as it unloaded, and the allocator
+  // can keep freed memory instead of returning it to the system
+  if (unloadingClient)
+    KODI::MEMORY::TrimHeap();
 
   return true;
 }
@@ -784,7 +776,8 @@ void CRetroPlayer::ResetPlayback()
 
 void CRetroPlayer::OpenOSD()
 {
-  CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_DIALOG_GAME_OSD);
+  // Posted, as the OSD is modal and a pause can come in a message its sender waits on
+  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTIVATE_WINDOW, WINDOW_DIALOG_GAME_OSD, 0);
 }
 
 void CRetroPlayer::CloseOSD()

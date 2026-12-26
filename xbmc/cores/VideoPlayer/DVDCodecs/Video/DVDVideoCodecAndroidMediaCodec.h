@@ -15,11 +15,15 @@
 #include "threads/Thread.h"
 #include "utils/Geometry.h"
 
+#include "platform/android/activity/JNIXBMCMediaCodecCallback.h"
 #include "platform/android/activity/JNIXBMCVideoView.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -28,11 +32,13 @@
 #include <androidjni/Surface.h>
 
 class CJNISurface;
+struct AVBSFContext;
+struct AVPacket;
 class CJNISurfaceTexture;
 class CJNIMediaCodec;
+class CJNIMediaCodecCodecException;
 class CJNIMediaCrypto;
 class CJNIMediaFormat;
-class CJNIMediaCodecBufferInfo;
 class CDVDMediaCodecOnFrameAvailable;
 class CJNIByteBuffer;
 class CBitstreamConverter;
@@ -107,7 +113,9 @@ private:
   std::vector<int> m_freeBuffers;
 };
 
-class CDVDVideoCodecAndroidMediaCodec : public CDVDVideoCodec, public CJNISurfaceHolderCallback
+class CDVDVideoCodecAndroidMediaCodec : public CDVDVideoCodec,
+                                        public CJNISurfaceHolderCallback,
+                                        public jni::CJNIXBMCMediaCodecCallback
 {
 public:
   CDVDVideoCodecAndroidMediaCodec(CProcessInfo& processInfo, bool surface_render = false);
@@ -129,9 +137,10 @@ public:
 
 protected:
   void Dispose();
-  void FlushInternal(void);
   void SignalEndOfStream();
   void InjectExtraData(CJNIMediaFormat& mediaformat);
+  void OpenHlgFilter();
+  void FilterHlg(uint8_t*& data, size_t& size);
   std::vector<uint8_t> GetHDRStaticMetadata();
   bool ConfigureMediaCodec(void);
   int GetOutputPicture(void);
@@ -150,7 +159,7 @@ protected:
   bool m_opened = false;
   bool m_needSecureDecoder = false;
   int m_codecControlFlags;
-  int m_state;
+  std::atomic<int> m_state{0};
 
   std::shared_ptr<jni::CJNIXBMCVideoView> m_jnivideoview;
   CJNISurface m_jnivideosurface;
@@ -169,9 +178,10 @@ protected:
   static std::atomic<bool> m_InstanceGuard;
 
   std::unique_ptr<CBitstreamConverter> m_bitstream;
+  AVBSFContext* m_hlgFilter = nullptr;
+  AVPacket* m_hlgPacket = nullptr;
   VideoPicture m_videobuffer;
 
-  int m_indexInputBuffer;
   bool m_render_surface;
   mpeg2_sequence* m_mpeg2_sequence = nullptr;
   bool m_useDTSforPTS = false;
@@ -181,4 +191,29 @@ public:
   void surfaceChanged(CJNISurfaceHolder holder, int format, int width, int height) override;
   void surfaceCreated(CJNISurfaceHolder holder) override;
   void surfaceDestroyed(CJNISurfaceHolder holder) override;
+
+  // async mode
+  void onInputBufferAvailable(int index) override;
+  void onOutputBufferAvailable(int index, int64_t presentationTimeUs, int flags) override;
+  void onOutputFormatChanged(CJNIMediaCodec codec, CJNIMediaFormat format) override;
+  void onError(CJNIMediaCodec codec, CJNIMediaCodecCodecException e) override;
+  void onStartError() override;
+
+private:
+  bool m_acceptingCallbacks{false};
+  std::mutex m_queueMutex;
+  std::condition_variable m_queueCond;
+
+  std::deque<int> m_inputBuffers;
+
+  struct OutputBuffer
+  {
+    ssize_t index{-1};
+    int64_t pts{AV_NOPTS_VALUE};
+    int flags{0};
+    std::optional<CJNIMediaFormat> format;
+  };
+
+  std::deque<OutputBuffer> m_outputBuffers;
+  std::optional<CJNIMediaFormat> m_pendingOutputFormat;
 };

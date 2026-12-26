@@ -121,6 +121,11 @@ struct PlaylistInformation
   std::chrono::milliseconds duration{0ms};
   std::vector<unsigned int> clips;
   std::map<unsigned int, std::chrono::milliseconds> clipDuration;
+
+  //! How many of the clips start at the timestamp the one before ended at, as clips cut from the
+  //! same content do when played in its order
+  unsigned int continuousJoins{0};
+
   std::vector<std::chrono::milliseconds> chapters;
   std::vector<VideoStreamInfo> videoStreams;
   std::vector<AudioStreamInfo> audioStreams;
@@ -134,12 +139,17 @@ struct PlaylistInformation
   //! Whether the playlist carries a Dolby Vision enhancement layer
   bool hasDolbyVision{false};
 
+  //! The packet identifiers of the audio and subtitle streams the playlist presents, which tell
+  //! apart streams alike in language and coding (eg. a commentary and the main mix)
+  std::set<unsigned int> presentedStreams;
+
   void clear()
   {
     playlist = 0;
     duration = 0ms;
     clips.clear();
     clipDuration.clear();
+    continuousJoins = 0;
     chapters.clear();
     videoStreams.clear();
     audioStreams.clear();
@@ -147,6 +157,7 @@ struct PlaylistInformation
     languages.clear();
     hasSecondaryVideo = false;
     hasDolbyVision = false;
+    presentedStreams.clear();
   }
 };
 

@@ -12,6 +12,7 @@
 #include "OverlayRendererUtil.h"
 #include "ServiceBroker.h"
 #include "application/ApplicationComponents.h"
+#include "application/ApplicationContentGeometry.h"
 #include "application/ApplicationPlayer.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
@@ -269,7 +270,9 @@ void CRenderer::Render(COverlay* o)
     {
       if (align == COverlay::ALIGN_SUBTITLE)
       {
-        RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+        RESOLUTION_INFO adjusted;
+        const RESOLUTION_INFO& resInfo =
+            CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(adjusted);
         state.x += m_rv.x1 + m_rv.Width() * 0.5f;
         state.y += m_rv.y1 + (resInfo.iSubtitles - resInfo.Overscan.top);
       }
@@ -328,6 +331,19 @@ bool CRenderer::HasVisibleOverlay(int idx) const
     }
   }
   return false;
+}
+
+void CRenderer::SetContentRect(SUBTITLES::STYLE::renderOpts& opts) const
+{
+  if (!m_subtitleAlignToContent)
+    return;
+
+  const auto geometry =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>();
+  const CRect picture =
+      KODI::VIDEO::GEOMETRY::PictureOnScreen(geometry->GetRenderInputs().geometry, m_rs, m_rd);
+  opts.contentWidth = picture.Width();
+  opts.contentHeight = picture.Height();
 }
 
 void CRenderer::SetVideoRect(CRect &source, CRect &dest, CRect &view)
@@ -479,6 +495,8 @@ void CRenderer::PrepareOverlays(int idx)
 
   bool doMarkDirty = false;
   bool hasImageSpu = false;
+  bool hasLibassImages = false;
+  m_currentImageSpu.clear();
   for (auto& e : m_buffers[idx])
   {
     // Clear last frame's cached output; libass may have invalidated the
@@ -499,6 +517,7 @@ void CRenderer::PrepareOverlays(int idx)
     if (o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) || o.IsOverlayType(DVDOVERLAY_TYPE_SPU))
     {
       hasImageSpu = true;
+      m_currentImageSpu.push_back(&o);
       if (o.m_textureid == 0)
         doMarkDirty = true;
       continue;
@@ -520,6 +539,8 @@ void CRenderer::PrepareOverlays(int idx)
     int currentChange = 0;
     e.renderedImages =
         ovAss.GetLibassHandler()->RenderImage(e.pts, rOpts, m_overlayStyle, &currentChange);
+    if (e.renderedImages)
+      hasLibassImages = true;
     if (currentChange > 0)
     {
       // Persist on the overlay so a skipped GUI render does not drop the change.
@@ -531,9 +552,20 @@ void CRenderer::PrepareOverlays(int idx)
   // PGS/DVB/SPU disappearance: arrival is caught by m_textureid==0 in
   // the loop above. Without this, a PGS subtitle ending leaves its
   // cached bitmap on the GUI plane until something else dirties.
-  if (hasImageSpu != m_prevHadImageSpu)
+  // Likewise libass output once its overlay is no longer added.
+  if (hasImageSpu != m_prevHadImageSpu || hasLibassImages != m_prevHadLibassImages)
     doMarkDirty = true;
+
   m_prevHadImageSpu = hasImageSpu;
+  m_prevHadLibassImages = hasLibassImages;
+
+  // A disc menu that removes part of its images keeps the rest, already uploaded, so neither
+  // check above sees it and the removed images stayed on the GUI plane.
+  if (m_currentImageSpu != m_prevImageSpu)
+  {
+    doMarkDirty = true;
+    m_prevImageSpu.swap(m_currentImageSpu);
+  }
 
   if (doMarkDirty)
     MarkDirty();
@@ -639,6 +671,8 @@ void CRenderer::LoadSettings()
   const auto settings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
   m_subtitleHorizontalAlign = settings->GetHorizontalAlignment();
   m_subtitleAlign = settings->GetAlignment();
+  m_subtitleAlignToContent = settings->IsAlignedToContent();
+  m_subtitleKeepAuthoredPositions = settings->IsKeepingAuthoredPositions();
   ResetSubtitlePosition();
 }
 
@@ -657,6 +691,8 @@ SUBTITLES::STYLE::renderOpts CRenderer::GetRenderOptions(const CDVDOverlayLibass
   rOpts.videoHeight = m_rd.Height();
   rOpts.frameWidth = m_rv.Width();
   rOpts.frameHeight = m_rv.Height();
+  SetContentRect(rOpts);
+  rOpts.keepAuthoredPositions = m_subtitleKeepAuthoredPositions;
 
   // Render subtitle of half-sbs and half-ou video in full screen, not in half screen
   if (m_stereomode == "left_right" || m_stereomode == "right_left")
@@ -743,7 +779,8 @@ void CRenderer::UpdateSubtitleStyle()
 void CRenderer::UpdateSubtitlePosition(SubtitleResolution& resolution)
 {
   CWinSystemBase* const winSystem{CServiceBroker::GetWinSystem()};
-  RESOLUTION_INFO resInfo = winSystem->GetGfxContext().GetResInfo();
+  RESOLUTION_INFO adjusted;
+  const RESOLUTION_INFO& resInfo = winSystem->GetGfxContext().GetResInfo(adjusted);
   resolution.pixelRatio = resInfo.fPixelRatio;
   resolution.overscanTop = resInfo.Overscan.top;
 
@@ -765,10 +802,11 @@ void CRenderer::UpdateSubtitlePosition(SubtitleResolution& resolution)
     {
       // m_subtitlePosition has been changed
       // and has been requested to save the value to resInfo
-      resInfo.iSubtitles = m_subtitlePosition + m_subtitleVerticalMargin;
+      RESOLUTION_INFO updated = resInfo;
+      updated.iSubtitles = m_subtitlePosition + m_subtitleVerticalMargin;
       winSystem->GetGfxContext().SetResInfo(winSystem->GetGfxContext().GetVideoResolution(),
-                                            resInfo);
-      m_subtitlePosResInfo = m_subtitlePosition + m_subtitleVerticalMargin;
+                                            updated);
+      m_subtitlePosResInfo = updated.iSubtitles;
     }
     else
       ResetSubtitlePosition();

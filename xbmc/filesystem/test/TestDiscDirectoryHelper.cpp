@@ -12,14 +12,20 @@
 #include "URL.h"
 #include "cores/VideoPlayer/Interface/StreamInfo.h"
 #include "filesystem/DiscDirectoryHelper.h"
+#include "language/LanguageLoader.h"
 #include "language/LanguageTag.h"
+#include "resources/LocalizeStrings.h"
+#include "resources/ResourcesComponent.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/StreamDetails.h"
 #include "utils/StringUtils.h"
 #include "video/Episode.h"
 
 #include <array>
 #include <chrono>
+#include <map>
+#include <memory>
 #include <numeric>
 #include <ranges>
 #include <set>
@@ -46,6 +52,19 @@ public:
 
 class TestDiscDirectoryHelper : public AdvancedSettingsResetBase
 {
+};
+
+// For what a label says, which takes its words from the language strings
+class TestDiscDirectoryHelperLabel : public TestDiscDirectoryHelper
+{
+protected:
+  void SetUp() override
+  {
+    ASSERT_TRUE(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Load(
+        KODI::LANGUAGE::CLanguageLoader::GetLanguagePath(), "resource.language.en_gb"));
+  }
+
+  void TearDown() override { CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Clear(); }
 };
 
 // A playlist holds where each of its chapters starts, not duration
@@ -2196,10 +2215,11 @@ TEST_F(TestDiscDirectoryHelper, GetEpisodePlaylists_RelaxedPlayAllPlaylist_WithF
 
     const CVideoInfoTag* tag{items[0]->GetVideoInfoTag()};
     EXPECT_EQ(tag->GetDuration(), expectedEpisode.duration) << "episode index " << episodeIndex;
-    EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, expectedEpisode.bookmark)
+    EXPECT_EQ(tag->HasEpisodeBookmark(), expectedEpisode.bookmark > 0.0)
         << "episode index " << episodeIndex;
     if (expectedEpisode.bookmark > 0.0)
     {
+      EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, expectedEpisode.bookmark);
       EXPECT_DOUBLE_EQ(tag->m_EpBookmark.totalTimeInSeconds, 5479.0);
     }
   }
@@ -2221,7 +2241,7 @@ TEST_F(TestDiscDirectoryHelper, GetEpisodePlaylists_RelaxedPlayAllPlaylist_WithF
       items, [](const auto& i) { return GetPlaylistFromPath(i->GetPath()) == 602u; })};
   ASSERT_NE(allEpisodeItem, items.cend());
   EXPECT_EQ((*allEpisodeItem)->GetVideoInfoTag()->GetDuration(), 5479);
-  EXPECT_DOUBLE_EQ((*allEpisodeItem)->GetVideoInfoTag()->m_EpBookmark.timeInSeconds, 0.0);
+  EXPECT_FALSE((*allEpisodeItem)->GetVideoInfoTag()->HasEpisodeBookmark());
 }
 
 // As GetEpisodePlaylists_RelaxedPlayAllPlaylist_WithFourEpisodePlaylist, but with the stream
@@ -2262,15 +2282,22 @@ TEST_F(TestDiscDirectoryHelper,
         StringUtils::Format("bluray://test/BDMV/PLAYLIST/{:05}.mpls", playlist), false));
   }
 
-  // Describes the streams of a whole playlist, as CBlurayDirectory::SetStreamDetails does
+  // Describes the streams of a whole playlist, as CBlurayDirectory::SetStreamDetails does: here a
+  // Dolby Vision stream with HDR10+, whose second HDR type is a video stream of its own
   CDiscDirectoryHelper helper{
       [&playlists](unsigned int playlist, CFileItem& item)
       {
         VideoStreamInfo video;
         video.valid = true;
+        video.hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
         const auto duration{static_cast<int>(playlists.at(playlist).duration.count() / 1000)};
-        item.GetVideoInfoTag()->m_streamDetails.SetStreams(
-            video, duration, AudioStreamInfo{}, SubtitleStreamInfo{}, CStreamDetail::MEDIA);
+        CStreamDetails& details{item.GetVideoInfoTag()->m_streamDetails};
+        details.SetStreams(video, duration, AudioStreamInfo{}, SubtitleStreamInfo{},
+                           CStreamDetail::MEDIA);
+        auto alternate{std::make_unique<CStreamDetailVideo>(video, duration, CStreamDetail::MEDIA)};
+        alternate->m_strHdrType = "hdr10plus";
+        details.AddStream(alternate.get());
+        alternate.release();
       }};
 
   // Episode 17 has playlist 601 to itself, so runs for all of it. Episodes 18-21 share 602 and each
@@ -2288,6 +2315,13 @@ TEST_F(TestDiscDirectoryHelper,
         << "episode index " << episodeIndex;
     EXPECT_EQ(tag->GetDuration(), static_cast<unsigned int>(EXPECTED_DURATIONS[episodeIndex]))
         << "episode index " << episodeIndex;
+    // and so is every video stream's
+    ASSERT_EQ(tag->m_streamDetails.GetVideoStreamCount(), 2) << "episode index " << episodeIndex;
+    for (int stream = 1; stream <= 2; ++stream)
+    {
+      EXPECT_EQ(tag->m_streamDetails.GetVideoDuration(stream), EXPECTED_DURATIONS[episodeIndex])
+          << "episode index " << episodeIndex << ", video stream " << stream;
+    }
   }
 }
 
@@ -2331,7 +2365,7 @@ TEST_F(TestDiscDirectoryHelper,
 
     // No episode bookmark, and the whole playlist as the duration
     const CVideoInfoTag* tag{items[0]->GetVideoInfoTag()};
-    EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, 0.0) << "episode index " << episodeIndex;
+    EXPECT_FALSE(tag->HasEpisodeBookmark()) << "episode index " << episodeIndex;
     if (EXPECTED_PLAYLISTS[episodeIndex] == 602u)
     {
       EXPECT_EQ(tag->GetDuration(), 5479) << "episode index " << episodeIndex;
@@ -2394,10 +2428,11 @@ TEST_F(TestDiscDirectoryHelper,
 
     const CVideoInfoTag* tag{items[0]->GetVideoInfoTag()};
     EXPECT_EQ(tag->GetDuration(), expectedEpisode.duration) << "episode index " << episodeIndex;
-    EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, expectedEpisode.bookmark)
+    EXPECT_EQ(tag->HasEpisodeBookmark(), expectedEpisode.bookmark > 0.0)
         << "episode index " << episodeIndex;
     if (expectedEpisode.bookmark > 0.0)
     {
+      EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, expectedEpisode.bookmark);
       EXPECT_DOUBLE_EQ(tag->m_EpBookmark.totalTimeInSeconds, 2948.0);
     }
   }
@@ -3697,9 +3732,10 @@ TEST_F(TestDiscDirectoryHelper, GetEpisodePlaylists_ThreeEpisodes_SingleEpisodeC
     EXPECT_EQ(tag->GetDuration(), static_cast<int>(expectedDuration));
 
     // The first episode starts at zero so needs no bookmark
-    EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, expectedStart);
+    EXPECT_EQ(tag->HasEpisodeBookmark(), expectedStart > 0.0);
     if (expectedStart > 0.0)
     {
+      EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, expectedStart);
       EXPECT_DOUBLE_EQ(tag->m_EpBookmark.totalTimeInSeconds, 16065.0);
     }
   }
@@ -4119,10 +4155,11 @@ TEST_F(TestDiscDirectoryHelper, GetEpisodePlaylists_FourEpisodesOneDouble_GroupM
 
     const CVideoInfoTag* tag{items[0]->GetVideoInfoTag()};
     EXPECT_EQ(tag->GetDuration(), expectedEpisode.duration) << "episode index " << episodeIndex;
-    EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, expectedEpisode.bookmark)
+    EXPECT_EQ(tag->HasEpisodeBookmark(), expectedEpisode.bookmark > 0.0)
         << "episode index " << episodeIndex;
     if (expectedEpisode.bookmark > 0.0)
     {
+      EXPECT_DOUBLE_EQ(tag->m_EpBookmark.timeInSeconds, expectedEpisode.bookmark);
       EXPECT_DOUBLE_EQ(tag->m_EpBookmark.totalTimeInSeconds, 5100.0);
     }
   }
@@ -4135,7 +4172,7 @@ TEST_F(TestDiscDirectoryHelper, GetEpisodePlaylists_FourEpisodesOneDouble_GroupM
       items, [](const auto& i) { return GetPlaylistFromPath(i->GetPath()) == 802u; })};
   ASSERT_NE(allEpisodeItem, items.cend());
   EXPECT_EQ((*allEpisodeItem)->GetVideoInfoTag()->GetDuration(), 5100);
-  EXPECT_DOUBLE_EQ((*allEpisodeItem)->GetVideoInfoTag()->m_EpBookmark.timeInSeconds, 0.0);
+  EXPECT_FALSE((*allEpisodeItem)->GetVideoInfoTag()->HasEpisodeBookmark());
 }
 
 // Consecutive playlists → group method assigns the nth playlist to episode n
@@ -4535,6 +4572,40 @@ TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_RemovesDuplicatesKeepingTheRic
   EXPECT_EQ(GetPlaylistFromPath(items[0]->GetPath()), 800u);
 }
 
+// A copy presenting a stream the richest does not is offered as well, as playback offers only the
+// streams of the playlist played. Streams alike in language and coding are told apart by packet
+// identifier. (Example: Falling Down (1993), whose playlist 12 presents only the commentary that
+// playlist 1 does not)
+TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_KeepsDuplicatesPresentingOtherStreams)
+{
+  CDiscDirectoryHelper helper;
+  CURL url("bluray://test/");
+  CFileItemList items;
+  CFileItemList allTitles;
+
+  PlaylistMap playlists{
+      {1u, MakePlaylist(1u, 120min, {10u}, {60min, 60min}, "eng", MakeAudioStreams(2),
+                        MakeSubtitleStreams(1))},
+      {12u, MakePlaylist(12u, 120min, {10u}, {60min, 60min}, "eng", MakeAudioStreams(1),
+                         MakeSubtitleStreams(1))},
+  };
+  playlists.at(1u).presentedStreams = {0x1100, 0x1101, 0x1200};
+  playlists.at(12u).presentedStreams = {0x1102, 0x1200};
+  ClipMap clips{{10u, MakeClip(120min, {1u, 12u})}};
+  ASSERT_TRUE(Validate(clips, playlists));
+
+  EXPECT_TRUE(
+      helper.GetMoviePlaylists(url, items, allTitles, -1, GetTitle::MAIN, clips, playlists));
+  EXPECT_EQ(GetPlaylists(items), (std::set<unsigned int>{1u, 12u}));
+
+  // Presenting only streams the richest does, it is a copy all the same
+  playlists.at(12u).presentedStreams = {0x1101, 0x1200};
+
+  EXPECT_TRUE(
+      helper.GetMoviePlaylists(url, items, allTitles, -1, GetTitle::MAIN, clips, playlists));
+  EXPECT_EQ(GetPlaylists(items), (std::set<unsigned int>{1u}));
+}
+
 // The playlist the disc names as the main one is the copy kept, even where another copy of the
 // same presentation exposes more streams, as the rest of the search identifies the movie by it.
 TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_RemovesDuplicatesKeepingTheMainPlaylist)
@@ -4750,6 +4821,119 @@ TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_RemovesHundredsOfDuplicates)
 
   EXPECT_TRUE(helper.GetMoviePlaylists(url, items, allTitles, -1, GetTitle::ALL, clips, playlists));
   EXPECT_EQ(items.Size(), 200);
+}
+
+// Discs hide the movie among copies playing its clips in other orders, and among copies in its own
+// order with some of its clips swapped for substitutes
+// (Example: Dirty Dancing (1987) UHD, whose movie is playlist 706)
+TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_KeepsMovieAmongShuffledCopies)
+{
+  struct Copy
+  {
+    std::vector<unsigned int> clips;
+    unsigned int continuousJoins;
+    bool hasAudio{true};
+  };
+  const std::map<unsigned int, Copy> shuffled{
+      {16u, {{504u, 505u, 506u, 507u, 500u, 503u, 509u}, 1u}},
+      {427u, {{504u, 505u, 507u, 500u, 503u, 506u, 509u}, 4u}},
+      {827u, {{503u, 507u, 500u, 505u, 504u, 506u, 509u}, 2u}},
+      {999u, {{500u, 506u, 507u, 505u, 504u, 503u, 509u}, 1u}},
+  };
+  const std::map<unsigned int, Copy> movie{
+      {706u, {{505u, 507u, 500u, 504u, 503u, 506u, 509u}, 6u}},
+  };
+  // 501, 502 and 508 are the substitutes for 507, 506 and 504
+  const std::map<unsigned int, Copy> substituted{
+      {81u, {{505u, 501u, 500u, 508u, 503u, 502u, 509u}, 6u}},
+      {342u, {{505u, 501u, 500u, 504u, 503u, 502u, 509u}, 6u, false}},
+      {431u, {{505u, 507u, 500u, 504u, 503u, 502u, 509u}, 6u, false}},
+      {722u, {{505u, 507u, 500u, 508u, 503u, 502u, 509u}, 6u}},
+      {792u, {{505u, 501u, 500u, 504u, 503u, 506u, 509u}, 6u, false}},
+      {933u, {{505u, 501u, 500u, 508u, 503u, 506u, 509u}, 6u}},
+      {955u, {{505u, 507u, 500u, 508u, 503u, 506u, 509u}, 6u}},
+  };
+  const std::map<unsigned int, std::chrono::milliseconds> durations{
+      {500u, 238739ms}, {501u, 26735ms}, {502u, 17434ms}, {503u, 343677ms}, {504u, 17767ms},
+      {505u, 443902ms}, {506u, 17434ms}, {507u, 26735ms}, {508u, 17767ms},  {509u, 4935097ms}};
+
+  const auto expectMovie{
+      [&durations](const std::vector<std::map<unsigned int, Copy>>& discCopies)
+      {
+        PlaylistMap playlists;
+        ClipMap clips;
+        for (const auto& copies : discCopies)
+        {
+          for (const auto& [playlist, copy] : copies)
+          {
+            PlaylistInformation information{MakePlaylist(
+                playlist, 6023351ms, copy.clips, {3000s, 3023s}, copy.hasAudio ? "eng" : "",
+                MakeAudioStreams(copy.hasAudio ? 5 : 0), MakeSubtitleStreams(3))};
+            information.continuousJoins = copy.continuousJoins;
+            playlists.emplace(playlist, std::move(information));
+            for (const unsigned int clip : copy.clips)
+            {
+              clips[clip].duration = durations.at(clip);
+              clips[clip].playlists.emplace_back(playlist);
+            }
+          }
+        }
+        ASSERT_TRUE(Validate(clips, playlists));
+
+        CDiscDirectoryHelper helper;
+        const CURL url("bluray://test/");
+        const CFileItemList allTitles;
+        for (const GetTitle job : {GetTitle::MAIN, GetTitle::SINGLE})
+        {
+          CFileItemList items;
+          EXPECT_TRUE(helper.GetMoviePlaylists(url, items, allTitles, -1, job, clips, playlists));
+          ASSERT_EQ(items.Size(), 1);
+          EXPECT_EQ(GetPlaylistFromPath(items[0]->GetPath()), 706u);
+        }
+      }};
+
+  {
+    SCOPED_TRACE("as on the disc");
+    expectMovie({shuffled, movie, substituted});
+  }
+  {
+    SCOPED_TRACE("without the copies using substitutes");
+    expectMovie({shuffled, movie});
+  }
+}
+
+// Discs give each version of the movie its own copies of some clips, all played in one order, so
+// how many playlists use those says nothing of which is the movie
+// (Example: Hoppers (2026), whose playlists 800 to 804 differ only in such clips)
+TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_KeepsLowestNumberedOfVersionsInOneOrder)
+{
+  CDiscDirectoryHelper helper;
+  CURL url("bluray://test/");
+  CFileItemList items;
+  CFileItemList allTitles;
+
+  // 801's own copy of the clip is used by another playlist too, unlike 800's
+  PlaylistMap playlists{
+      {800u, MakePlaylist(800u, 120min, {1u, 2u}, {60min, 60min}, "eng", MakeAudioStreams(2))},
+      {801u, MakePlaylist(801u, 120min, {1u, 3u}, {60min, 60min}, "eng", MakeAudioStreams(2))},
+      {802u, MakePlaylist(802u, 120min, {1u, 3u}, {60min, 60min}, "eng", MakeAudioStreams(2))},
+  };
+  ClipMap clips{
+      {1u, MakeClip(119min, {800u, 801u, 802u})},
+      {2u, MakeClip(1min, {800u})},
+      {3u, MakeClip(1min, {801u, 802u})},
+  };
+  ASSERT_TRUE(Validate(clips, playlists));
+
+  EXPECT_TRUE(
+      helper.GetMoviePlaylists(url, items, allTitles, -1, GetTitle::MAIN, clips, playlists));
+  ASSERT_EQ(items.Size(), 1);
+  EXPECT_EQ(GetPlaylistFromPath(items[0]->GetPath()), 800u);
+
+  EXPECT_TRUE(
+      helper.GetMoviePlaylists(url, items, allTitles, -1, GetTitle::SINGLE, clips, playlists));
+  ASSERT_EQ(items.Size(), 1);
+  EXPECT_EQ(GetPlaylistFromPath(items[0]->GetPath()), 800u);
 }
 
 // Playlists of the same overall length cut into clips of the same durations are only the same
@@ -5166,8 +5350,9 @@ TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_PictureInPicturePresentationAl
 }
 
 // The streams a playlist starts on are named alongside its chapters and duration, so that two
-// playlists presenting the same content can be told apart when a disc is browsed
-TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_LabelNamesTheDefaultStreams)
+// playlists presenting the same content can be told apart when a disc is browsed. A person reads
+// this, so the languages are named rather than coded.
+TEST_F(TestDiscDirectoryHelperLabel, GetMoviePlaylists_LabelNamesTheDefaultStreams)
 {
   CDiscDirectoryHelper helper;
   CURL url("bluray://test/");
@@ -5186,7 +5371,8 @@ TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_LabelNamesTheDefaultStreams)
   EXPECT_TRUE(
       helper.GetMoviePlaylists(url, items, allTitles, -1, GetTitle::SINGLE, clips, playlists));
   ASSERT_EQ(items.Size(), 1);
-  EXPECT_TRUE(items[0]->GetLabel2().ends_with("jpn | jpn")) << items[0]->GetLabel2();
+  EXPECT_TRUE(items[0]->GetLabel2().ends_with("Languages: Japanese Audio | Japanese Subtitles"))
+      << items[0]->GetLabel2();
 }
 
 // A playlist naming no language for the streams it starts on says nothing to add to its label

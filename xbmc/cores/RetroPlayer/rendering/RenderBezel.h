@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include "cores/GameSettings.h"
 #include "utils/Geometry.h"
 
 #include <memory>
@@ -16,6 +15,7 @@
 #include <string>
 
 class CTexture;
+class CTextureCache;
 
 namespace KODI
 {
@@ -28,6 +28,14 @@ namespace RETRO
  * 4:3. Where its window sits varies from one picture to the next - a picture
  * of an arcade cabinet puts it wherever the cabinet's screen is - so the
  * window is found from the picture itself.
+ *
+ * FindGameWindow() finds the window once, when the picture loads. The picture is
+ * then drawn as it is, so any glass and the frame's soft inner edge lie over
+ * the game as the artist drew them.
+ *
+ * Finding the window this way assumes the picture's centre is inside it. The
+ * run of opaque pixels that starts the frame is how Kodi reads the picture,
+ * not something the artwork has to be made for.
  */
 class CRenderBezel
 {
@@ -41,10 +49,11 @@ public:
    * thread.
    *
    * \param url The bezel's picture
+   * \param textureCache The cache the picture is kept in
    *
    * \return The bezel, or nullptr if the picture didn't load or has no window
    */
-  static std::unique_ptr<CRenderBezel> Load(const std::string& url);
+  static std::unique_ptr<CRenderBezel> Load(const std::string& url, CTextureCache& textureCache);
 
   /*!
    * \brief The part of the screen the bezel covers, kept to its own shape
@@ -67,9 +76,9 @@ public:
    * \brief Find the window in a picture
    *
    * The window is the run of the middle row and column, either side of the
-   * centre, that the frame doesn't cover. A window may be glass rather than
-   * clear - a photo of a switched-off screen left at part opacity - so
-   * anything short of opaque counts.
+   * centre, before the frame. The frame starts at the first few fully opaque
+   * pixels in a row, or at any fully opaque pixels left at the edge of the
+   * picture, so glass and the frame's soft inner edge are window.
    *
    * \param pixels 32-bit pixels, alpha in the fourth byte
    * \param width The picture's width
@@ -79,50 +88,19 @@ public:
    *
    * \return True if the picture has a window at its centre, false otherwise
    */
-  static bool FindWindow(const uint8_t* pixels,
-                         unsigned int width,
-                         unsigned int height,
-                         unsigned int pitch,
-                         CRect& window);
+  static bool FindGameWindow(const uint8_t* pixels,
+                             unsigned int width,
+                             unsigned int height,
+                             unsigned int pitch,
+                             CRect& window);
 
   /*!
-   * \brief Clear any glass from the window, so it doesn't darken the game
-   *
-   * The soft edge where the frame meets the window is kept.
-   *
-   * \param pixels 32-bit pixels, alpha in the fourth byte
-   * \param width The picture's width
-   * \param height The picture's height
-   * \param pitch The bytes from one row to the next
-   * \param window The window found by FindWindow()
-   */
-  static void ClearWindow(uint8_t* pixels,
-                          unsigned int width,
-                          unsigned int height,
-                          unsigned int pitch,
-                          const CRect& window);
-
-  /*!
-   * \brief True if a bezel can be shown in the given stretch mode
-   *
-   * Stretching to 16:9 or to the screen asks for the whole screen, so the
-   * bezel steps aside.
-   */
-  static bool IsShownInStretchMode(STRETCHMODE stretchMode);
-
-  /*!
-   * \brief True if the game, drawn inside the window, is framed well enough to
-   *        show the bezel
-   *
-   * The game must fit in the window, cover most of it, and not shrink much to
-   * do so. A small window, such as a photo of a cabinet with its screen in the
-   * middle, or a window of the wrong shape for the game, is not shown.
+   * \brief True if the game, drawn inside the window, fits in it
    *
    * \param window The window on screen
    * \param gameInWindow Where the game is drawn inside the window
-   * \param gameOnScreen Where the game is drawn without a bezel
    */
-  static bool FramesGame(const CRect& window, const CRect& gameInWindow, const CRect& gameOnScreen);
+  static bool FramesGame(const CRect& window, const CRect& gameInWindow);
 
 private:
   CRenderBezel(std::unique_ptr<CTexture> texture, const CRect& window);

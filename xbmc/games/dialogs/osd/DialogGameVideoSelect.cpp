@@ -11,7 +11,6 @@
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "ServiceBroker.h"
-#include "application/Application.h"
 #include "cores/RetroPlayer/guibridge/GUIGameRenderManager.h"
 #include "cores/RetroPlayer/guibridge/GUIGameVideoHandle.h"
 #include "games/dialogs/DialogGameDefines.h"
@@ -37,7 +36,7 @@ CDialogGameVideoSelect::CDialogGameVideoSelect(int windowId)
     m_vecItems(new CFileItemList)
 {
   // Initialize CGUIWindow
-  m_loadType = KEEP_IN_MEMORY;
+  SetLoadType(KEEP_IN_MEMORY);
 }
 
 CDialogGameVideoSelect::~CDialogGameVideoSelect() = default;

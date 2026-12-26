@@ -8,6 +8,7 @@
 
 #include "GameServices.h"
 
+#include "ServiceBroker.h"
 #include "controllers/Controller.h"
 #include "controllers/ControllerManager.h"
 #include "cores/RetroPlayer/shaders/ShaderPresetFactory.h"
@@ -15,8 +16,6 @@
 #include "games/GameSettings.h"
 #include "games/GameUtils.h"
 #include "games/agents/input/AgentInput.h"
-#include "games/database/GameDatabase.h"
-#include "profiles/ProfileManager.h"
 #include "utils/FileExtensionProvider.h"
 
 using namespace KODI;
@@ -89,5 +88,6 @@ void CGameServices::OnAddonRepoInstalled()
   CGameUtils::UpdateInstallableAddons();
 
   // Update game extensions
-  m_fileExtensionProvider.RegisterGameExtensions(CGameUtils::GetGameExtensions());
+  CServiceBroker::GetFileExtensionProvider().RegisterGameExtensions(
+      CGameUtils::GetGameExtensions());
 }

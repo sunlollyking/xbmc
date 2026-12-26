@@ -32,10 +32,8 @@ void CGameSettings::Reset()
 
 bool CGameSettings::operator==(const CGameSettings &rhs) const
 {
-  return m_videoFilter == rhs.m_videoFilter &&
-         m_stretchMode == rhs.m_stretchMode &&
-         m_rotationDegCCW == rhs.m_rotationDegCCW &&
-         m_bezelEnabled == rhs.m_bezelEnabled;
+  return m_videoFilter == rhs.m_videoFilter && m_stretchMode == rhs.m_stretchMode &&
+         m_rotationDegCCW == rhs.m_rotationDegCCW && m_bezelEnabled == rhs.m_bezelEnabled;
 }
 
 void CGameSettings::SetVideoFilter(std::string_view videoFilter)

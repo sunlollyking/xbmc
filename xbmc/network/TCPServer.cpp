@@ -10,6 +10,7 @@
 
 #include "ServiceBroker.h"
 #include "interfaces/AnnouncementManager.h"
+#include "interfaces/AnnouncementV14.h"
 #include "interfaces/json-rpc/JSONRPC.h"
 #include "network/Network.h"
 #include "settings/AdvancedSettings.h"
@@ -69,6 +70,9 @@ using namespace JSONRPC;
 namespace
 {
 constexpr size_t maxBufferLength = 64 * 1024;
+
+// Unfinished JSON-RPC request buffered per client, beyond which the peer is dropped
+constexpr size_t maxRequestBufferLength = 4 * 1024 * 1024;
 
 // Output queued for a peer that has stopped reading, beyond which it is dropped
 constexpr size_t maxQueuedOutput = 16 * 1024 * 1024;
@@ -353,10 +357,7 @@ int CTCPServer::GetCapabilities()
   return Response | Announcing;
 }
 
-void CTCPServer::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                          const std::string& sender,
-                          const std::string& message,
-                          const CVariant& data)
+void CTCPServer::OnAnnouncement(const ANNOUNCEMENT::Announcement& announcement)
 {
   // Take a snapshot under the lock and send outside it. Each entry is a shared_ptr, so a
   // connection the Process thread drops mid-iteration stays alive until we are done with it.
@@ -369,17 +370,23 @@ void CTCPServer::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
     connections = m_connections;
   }
 
-  std::string str = IJSONRPCAnnouncer::AnnouncementToJSONRPC(flag, sender, message, data, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_jsonOutputCompact);
-
-  for (const auto& connection : connections)
+  // Temporary: clients are sent the JSON-RPC v14 notifications; removed with JSON-RPC v15.
+  for (const auto& [flag, sender, message, data] : ANNOUNCEMENT::V14::NotificationsOf(announcement))
   {
-    {
-      std::unique_lock connLock(connection->m_critSection);
-      if ((connection->GetAnnouncementFlags() & flag) == 0)
-        continue;
-    }
+    std::string str = IJSONRPCAnnouncer::AnnouncementToJSONRPC(
+        flag, sender, message, data,
+        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_jsonOutputCompact);
 
-    connection->Send(str.c_str(), str.size());
+    for (const auto& connection : connections)
+    {
+      {
+        std::unique_lock connLock(connection->m_critSection);
+        if ((connection->GetAnnouncementFlags() & flag) == 0)
+          continue;
+      }
+
+      connection->Send(str.c_str(), str.size());
+    }
   }
 }
 
@@ -958,6 +965,13 @@ void CTCPServer::CTCPClient::PushBuffer(CTCPServer* host, const char* buffer, in
     if (m_beginChar != 0)
     {
       m_buffer.push_back(c);
+      if (m_buffer.size() > maxRequestBufferLength)
+      {
+        CLog::Log(LOGINFO, "JSONRPC Server: client buffer size {} exceeded",
+                  maxRequestBufferLength);
+        RequestClose();
+        return;
+      }
       if (inObject)
       {
         if (!inString)
@@ -1045,14 +1059,12 @@ void CTCPServer::CTCPClient::Copy(const CTCPClient& client)
 CTCPServer::CWebSocketClient::CWebSocketClient(CWebSocket *websocket)
 {
   m_websocket = websocket;
-  m_buffer.reserve(maxBufferLength);
 }
 
 CTCPServer::CWebSocketClient::CWebSocketClient(const CWebSocketClient& client)
   : CTCPServer::CTCPClient(client)
 {
   *this = client;
-  m_buffer.reserve(maxBufferLength);
 }
 
 CTCPServer::CWebSocketClient::CWebSocketClient(CWebSocket *websocket, const CTCPClient& client)
@@ -1060,7 +1072,6 @@ CTCPServer::CWebSocketClient::CWebSocketClient(CWebSocket *websocket, const CTCP
   Copy(client);
 
   m_websocket = websocket;
-  m_buffer.reserve(maxBufferLength);
 }
 
 CTCPServer::CWebSocketClient::~CWebSocketClient()
@@ -1086,11 +1097,16 @@ void CTCPServer::CWebSocketClient::Send(const char *data, unsigned int size)
 
   const CWebSocketMessage *msg = m_websocket->Send(WebSocketTextFrame, data, size);
   if (msg == NULL || !msg->IsComplete())
+  {
+    delete msg;
     return;
+  }
 
   std::vector<const CWebSocketFrame *> frames = msg->GetFrames();
   for (unsigned int index = 0; index < frames.size(); index++)
     CTCPClient::Send(frames.at(index)->GetFrameData(), (unsigned int)frames.at(index)->GetFrameLength());
+
+  delete msg;
 }
 
 void CTCPServer::CWebSocketClient::PushBuffer(CTCPServer *host, const char *buffer, int length)
@@ -1163,8 +1179,11 @@ void CTCPServer::CWebSocketClient::Disconnect()
       // socket takes now is written: it is not worth waiting for a peer that has stopped reading.
       const CWebSocketFrame* closeFrame = m_websocket->Close();
       if (closeFrame)
+      {
         CTCPClient::Send(closeFrame->GetFrameData(),
                          static_cast<unsigned int>(closeFrame->GetFrameLength()));
+        delete closeFrame;
+      }
     }
   }
 

@@ -15,7 +15,6 @@
 #include "filesystem/UDFContext.h"
 #endif
 
-#include <atomic>
 #include <chrono>
 #include <list>
 #include <memory>
@@ -67,7 +66,6 @@ public:
   int Read(uint8_t* buf, int buf_size) override;
   int ReadBlocks(uint8_t* buf, int lba, int num_blocks);
   int64_t Seek(int64_t offset, int whence) override;
-  void Abort() override;
   bool IsEOF() override;
   int64_t GetLength() override;
   int GetBlockSize() override { return 6144; }
@@ -142,6 +140,24 @@ public:
    */
   bool IsDefaultStream(int pid) const;
 
+  /*!
+   * \brief Check whether the playlist being played presents a stream, ie. whether the stream
+   *        number table of any of its play items lists it.
+   * \param pid The packet identifier of the stream
+   * \return False for an audio or subtitle stream the playlist does not present, true otherwise
+   */
+  bool IsPresentedStream(int pid) const;
+
+  /*!
+   * \brief Check whether a playlist presents a stream (see IsPresentedStream(int)). A playlist
+   *        whose longest play item has no stream number table presents every stream its clip
+   *        carries.
+   * \param title The playlist
+   * \param pid The packet identifier of the stream
+   * \return False for an audio or subtitle stream the playlist does not present, true otherwise
+   */
+  static bool IsPresentedStream(const BLURAY_TITLE_INFO& title, int pid);
+
   struct ClipTime
   {
     uint64_t inTime{0};
@@ -160,6 +176,26 @@ public:
   //! hand the clip start held at a join to the demuxer opened after it
   void ReleaseClipStart() { m_clipStartHeld = false; }
   bool IsClipStartHeld() const { return !m_navmode && m_clipStartHeld && !m_clipStart.empty(); }
+
+  /*!
+   * \brief Select an audio stream of the current play item in libbluray in navigation mode, so
+   *        that the disc program and later play items keep it.
+   * \param pid The packet identifier of the stream
+   * \return True if the play item presents the stream, false otherwise or while an event is held
+   */
+  bool SetActiveAudioStream(int pid);
+
+  /*!
+   * \brief Select a subtitle stream of the current play item in libbluray in navigation mode, so
+   *        that the disc program and later play items keep it.
+   * \param pid The packet identifier of the stream
+   * \param visible Whether the subtitle stream is shown
+   * \return True if the play item presents the stream, false otherwise or while an event is held
+   */
+  bool SetActiveSubtitleStream(int pid, bool visible);
+
+  //! show or hide the presentation graphic stream libbluray last reported, in navigation mode
+  void SetSubtitleVisible(bool visible);
 
   void OverlayCallback(const BD_OVERLAY * const);
 #ifdef HAVE_LIBBLURAY_BDJ
@@ -198,6 +234,12 @@ protected:
   uint32_t m_angle = 0;
   bool m_menu = false;
   bool m_isInMainMenu = false;
+  //! The loaded menu is a pop-up menu. libbluray reports this only when it changes, also across
+  //! playlists.
+  bool m_popupMenu = false;
+  //! The playlist counts as a menu in any title: it has shown an HDMV menu other than its pop-up,
+  //! and the disc hadn't so far played a possible main title without any menu
+  bool m_menuPlaylist = false;
   bool m_hasOverlay = false;
   bool m_navmode = false;
   int m_dispTimeBeforeRead = 0;
@@ -221,9 +263,6 @@ protected:
     HOLD_STILL,
     HOLD_ERROR,
   } m_hold = HOLD_NONE;
-  //! Set by Abort() from the thread closing the player. Kept apart from m_hold, which playback
-  //! events overwrite
-  std::atomic<bool> m_aborted{false};
   //! Units libbluray has failed to read since it last returned data
   unsigned int m_readErrors = 0;
   BD_EVENT m_event;
@@ -267,6 +306,10 @@ protected:
      */
     bool GetClipStreamLanguage(int pid, std::string& language) const;
     void OpenClipSpan();
+    bool CanSelectStream() const;
+    //! Count the playlist as a menu, as it shows a menu other than its pop-up, unless the disc has
+    //! so far played a possible main title and no menu
+    void MarkMenuPlaylist();
 
     std::unique_ptr<CDVDInputStreamFile> m_pstream;
     std::string m_rootPath;
@@ -298,4 +341,5 @@ protected:
     size_t m_clipStartOffset{0};
     bool m_clipStartHeld{false};
     uint64_t m_clipStartEnd{0};
+    uint32_t m_pgStreamNumber{0};
 };

@@ -8,11 +8,6 @@
 
 #pragma once
 
-/*!
- \file FileItem.h
- \brief
- */
-
 #include "SourceType.h"
 #include "URL.h"
 #include "XBDateTime.h"
@@ -100,38 +95,47 @@ class CFileItem : public CGUIListItem, public IArchivable, public ISerializable,
 public:
   CFileItem();
   CFileItem(const CFileItem& item);
+  //! \brief A copy of item that refers to path instead
+  CFileItem(const CFileItem& item, std::string_view path);
   explicit CFileItem(const CGUIListItem& item);
   explicit CFileItem(const std::string& strLabel);
   explicit CFileItem(const char* strLabel);
+  //! \brief An item with path and label. Unlike CFileItem(path, isFolder), nothing is derived
+  //! from the path.
+  CFileItem(std::string_view path, std::string_view label);
+  //! \brief Keeps a string literal label from choosing CFileItem(std::string_view, bool)
+  CFileItem(std::string_view path, const char* label) : CFileItem(path, std::string_view{label}) {}
   CFileItem(const CURL& path, bool bIsFolder);
   CFileItem(std::string_view strPath, bool bIsFolder);
   explicit CFileItem(const CSong& song);
   CFileItem(const CSong& song, const MUSIC_INFO::CMusicInfoTag& music);
   CFileItem(const CURL &path, const CAlbum& album);
   CFileItem(std::string_view path, const CAlbum& album);
-  explicit CFileItem(const CArtist& artist);
+  CFileItem(std::string_view path, const CArtist& artist);
   explicit CFileItem(const CGenre& genre);
   explicit CFileItem(const MUSIC_INFO::CMusicInfoTag& music);
   explicit CFileItem(const CVideoInfoTag& movie);
+  //! \brief An item filled in from the tag like CFileItem(tag), that refers to path instead
+  CFileItem(std::string_view path, const CVideoInfoTag& tag);
   explicit CFileItem(const std::shared_ptr<PVR::CPVREpgInfoTag>& tag);
   explicit CFileItem(const std::shared_ptr<PVR::CPVREpgSearchFilter>& filter);
   explicit CFileItem(const std::shared_ptr<PVR::CPVRChannelGroupMember>& channelGroupMember);
   explicit CFileItem(const std::shared_ptr<PVR::CPVRRecording>& record);
   explicit CFileItem(const std::shared_ptr<PVR::CPVRTimerInfoTag>& timer);
+  CFileItem(std::string_view path, const std::shared_ptr<PVR::CPVRTimerInfoTag>& timer);
   explicit CFileItem(const std::string_view path,
                      const std::shared_ptr<PVR::CPVRProvider>& provider);
   explicit CFileItem(const CMediaSource& share);
   explicit CFileItem(const std::shared_ptr<const ADDON::IAddon>& addonInfo);
+  CFileItem(std::string_view path, const std::shared_ptr<const ADDON::IAddon>& addonInfo);
   explicit CFileItem(const std::shared_ptr<const IEvent>& eventLogEntry);
 
   ~CFileItem() override;
   CGUIListItem* Clone() const override { return new CFileItem(*this); }
 
   const CURL& GetURL() const;
-  void SetURL(const CURL& url);
   bool IsURL(const CURL& url) const;
   const std::string& GetPath() const;
-  void SetPath(std::string path);
   bool IsPath(const std::string& path, bool ignoreURLOptions = false) const;
 
   const CURL& GetDynURL() const;
@@ -390,7 +394,7 @@ public:
   /*! \brief Assemble the filename of a particular piece of local artwork for an item,
              and check for file existence.
    \param artFile the art file to search for.
-   \param useFolder whether to look in the folder for the art file. Defaults to false.
+   \param useFolder whether to look in the folder for the art file.
    \return the path to the local artwork if it exists, empty otherwise.
    \sa GetLocalArt
    */
@@ -535,7 +539,7 @@ public:
   void SetFromAlbum(const CAlbum &album);
   /*! \brief Sets details using the information from the CSong object
    Sets the song in the music info tag and uses its information to set the
-   label, path, song-specific properties and artwork.
+   label, song-specific properties and artwork, and the path of an item that has none.
    \param song song details to use and set
    */
   void SetFromSong(const CSong &song);
@@ -557,6 +561,10 @@ public:
   bool HasCueDocument() const;
   bool LoadTracksFromCueDocument(CFileItemList& scannedItems);
 
+protected:
+  //! \brief The path of an item is given on construction, only derived classes can change it
+  void SetPath(std::string path);
+
 private:
   /*! \brief Recalculate item's MIME type if it is not set or is set to "application/octet-stream".
    Resolve the MIME type based on file extension or a web lookup.
@@ -576,7 +584,8 @@ private:
   void FillMusicInfoTag(const std::shared_ptr<const PVR::CPVREpgInfoTag>& tag);
 
   /*!
-   \brief Return \p url, parsing \p path into it on first use.
+   \brief Return \p url, parsing \p path into it on first use. \p valid records whether \p url is
+   filled.
 
    The getters are const but fill their cache, so two readers are really two writers. Double-checked
    locking keeps the already-filled case a single atomic load.

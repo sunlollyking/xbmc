@@ -17,6 +17,7 @@
 #include "URL.h"
 #include "Util.h"
 #include "addons/AddonSystemSettings.h"
+#include "addons/Scraper.h"
 #include "dialogs/GUIDialogYesNo.h"
 #include "filesystem/AddonsPaths.h"
 #include "filesystem/LibraryPaths.h"
@@ -40,6 +41,7 @@
 #include "music/MusicFileItemClassify.h"
 #include "music/MusicLibraryQueue.h"
 #include "music/dialogs/GUIDialogInfoProviderSettings.h"
+#include "music/dialogs/GUIDialogMusicInfo.h"
 #include "music/tags/MusicInfoTag.h"
 #include "network/NetworkFileItemClassify.h"
 #include "playlists/PlayList.h"
@@ -64,6 +66,7 @@
 #include "video/VideoDatabase.h"
 #include "video/VideoDbPaths.h"
 #include "video/VideoFileItemClassify.h"
+#include "video/VideoLibrary.h"
 #include "video/dialogs/GUIDialogVideoInfo.h"
 #include "video/windows/GUIWindowVideoNav.h"
 #include "view/GUIViewState.h"
@@ -496,7 +499,7 @@ bool CGUIWindowMusicNav::GetDirectory(const std::string &strDirectory, CFileItem
   }
   else if (PLAYLIST::IsPlayList(items))
     items.SetContent(MEDIA::CONTENT::SONGS);
-  else if (URIUtils::PathEquals(strDirectory, "special://musicplaylists/") ||
+  else if (URIUtils::PathEquals(strDirectory, CUtil::PlaylistsPathOf(MediaSection::MUSIC)) ||
            URIUtils::PathEquals(strDirectory, MEDIA::LIBRARY_PATH::MUSIC_PLAYLISTS))
     items.SetContent(MEDIA::CONTENT::PLAYLISTS);
   else if (URIUtils::PathEquals(strDirectory, "plugin://music/"))
@@ -539,7 +542,7 @@ void CGUIWindowMusicNav::UpdateButtons()
   std::string strLabel;
 
   // "Playlists"
-  if (m_vecItems->IsPath("special://musicplaylists/"))
+  if (m_vecItems->IsPath(CUtil::PlaylistsPathOf(MediaSection::MUSIC)))
     strLabel = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(136);
   // "{Playlist Name}"
   else if (PLAYLIST::IsPlayList(*m_vecItems))
@@ -599,8 +602,7 @@ void CGUIWindowMusicNav::GetContextButtons(int itemNumber, CContextButtons &butt
     const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
 
     // are we in the playlists location?
-    bool inPlaylists = m_vecItems->IsPath(CUtil::MusicPlaylistsLocation()) ||
-      m_vecItems->IsPath("special://musicplaylists/");
+    const bool inPlaylists{CUtil::IsPlaylistsPath(m_vecItems->GetPath(), MediaSection::MUSIC)};
 
     if (m_vecItems->IsPath(CSourcesDirectory::PathOf(MediaSection::MUSIC)))
     {
@@ -691,18 +693,17 @@ void CGUIWindowMusicNav::GetContextButtons(int itemNumber, CContextButtons &butt
         }
         if (item->HasMusicInfoTag() && !item->GetMusicInfoTag()->GetArtistString().empty())
         {
-          CVideoDatabase database;
-          database.Open();
-          if (database.GetMatchingMusicVideo(item->GetMusicInfoTag()->GetArtistString()) > -1)
+          if (VIDEO::LIBRARY::GetMatchingMusicVideo(item->GetMusicInfoTag()->GetArtistString()) >
+              -1)
             buttons.Add(CONTEXT_BUTTON_GO_TO_ARTIST, 20400);
         }
         if (item->HasMusicInfoTag() && !item->GetMusicInfoTag()->GetArtistString().empty() &&
           !item->GetMusicInfoTag()->GetAlbum().empty() &&
           !item->GetMusicInfoTag()->GetTitle().empty())
         {
-          CVideoDatabase database;
-          database.Open();
-          if (database.GetMatchingMusicVideo(item->GetMusicInfoTag()->GetArtistString(), item->GetMusicInfoTag()->GetAlbum(), item->GetMusicInfoTag()->GetTitle()) > -1)
+          if (VIDEO::LIBRARY::GetMatchingMusicVideo(item->GetMusicInfoTag()->GetArtistString(),
+                                                    item->GetMusicInfoTag()->GetAlbum(),
+                                                    item->GetMusicInfoTag()->GetTitle()) > -1)
             buttons.Add(CONTEXT_BUTTON_PLAY_OTHER, 20401);
         }
         if (item->HasVideoInfoTag() && !item->IsFolder())
@@ -760,12 +761,7 @@ bool CGUIWindowMusicNav::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
         int idArtist = m_musicdatabase.GetArtistByName(item->GetLabel());
         if (idArtist == -1)
           return false;
-        std::string path = StringUtils::Format("{}{}/", MUSIC::DB_PATH::ARTISTS, idArtist);
-        CArtist artist;
-        m_musicdatabase.GetArtist(idArtist, artist, false);
-        *item = CFileItem(artist);
-        item->SetPath(path);
-        CGUIWindowMusicBase::OnContextButton(itemNumber,button);
+        CGUIDialogMusicInfo::ShowForArtist(idArtist);
         Refresh();
         m_viewControl.SetSelectedItem(itemNumber);
         return true;
@@ -777,12 +773,7 @@ bool CGUIWindowMusicNav::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
         int idAlbum = m_musicdatabase.GetAlbumByName(item->GetLabel());
         if (idAlbum == -1)
           return false;
-        std::string path = StringUtils::Format("{}{}/", MUSIC::DB_PATH::ALBUMS, idAlbum);
-        CAlbum album;
-        m_musicdatabase.GetAlbum(idAlbum, album, false);
-        *item = CFileItem(path,album);
-        item->SetPath(path);
-        CGUIWindowMusicBase::OnContextButton(itemNumber,button);
+        CGUIDialogMusicInfo::ShowForAlbum(idAlbum);
         Refresh();
         m_viewControl.SetSelectedItem(itemNumber);
         return true;
@@ -819,21 +810,25 @@ bool CGUIWindowMusicNav::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
   case CONTEXT_BUTTON_GO_TO_ARTIST:
     {
       std::string strPath;
-      CVideoDatabase database;
-      database.Open();
       strPath = StringUtils::Format(
           "{}{}/", VIDEO::DB_PATH::MUSICVIDEO_ARTISTS,
-          database.GetMatchingMusicVideo(item->GetMusicInfoTag()->GetArtistString()));
+          VIDEO::LIBRARY::GetMatchingMusicVideo(item->GetMusicInfoTag()->GetArtistString()));
       CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_VIDEO_NAV,strPath);
       return true;
     }
 
   case CONTEXT_BUTTON_PLAY_OTHER:
     {
-      CVideoDatabase database;
-      database.Open();
       CVideoInfoTag details;
-      database.GetMusicVideoInfo("", details, database.GetMatchingMusicVideo(item->GetMusicInfoTag()->GetArtistString(), item->GetMusicInfoTag()->GetAlbum(), item->GetMusicInfoTag()->GetTitle()));
+      VIDEO::LIBRARY::WithDatabase(
+          [&item, &details](CVideoDatabase& db)
+          {
+            db.GetMusicVideoInfo(
+                "", details,
+                db.GetMatchingMusicVideo(item->GetMusicInfoTag()->GetArtistString(),
+                                         item->GetMusicInfoTag()->GetAlbum(),
+                                         item->GetMusicInfoTag()->GetTitle()));
+          });
       CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PLAY, 0, 0,
                                                  static_cast<void*>(new CFileItem(details)));
       return true;
@@ -880,8 +875,7 @@ bool CGUIWindowMusicNav::GetSongsFromPlayList(const std::string& strPlayList, CF
 
   if (m_guiState.get() && !m_guiState->HideParentDirItems())
   {
-    CFileItemPtr pItem(new CFileItem(".."));
-    pItem->SetPath(strParentPath);
+    CFileItemPtr pItem(new CFileItem(strParentPath, ".."));
     items.Add(pItem);
   }
 

@@ -97,6 +97,27 @@ enum class CecPowerStatus
   UNKNOWN = 4,
 };
 
+/*!
+ * \brief How a peripheral is powered
+ */
+enum class PeripheralBatteryState
+{
+  UNKNOWN,
+  NOT_SUPPORTED, //!< can't report a battery, such as a CEC adapter
+  WIRED, //!< powered by its cable, with no battery
+  DISCHARGING,
+  CHARGING,
+  FULL, //!< plugged in with a full battery
+};
+
+struct PeripheralBattery
+{
+  PeripheralBatteryState state{PeripheralBatteryState::UNKNOWN};
+  int level{-1}; //!< battery charge in percent (0-100), or -1 if unknown
+
+  bool operator==(const PeripheralBattery& other) const = default;
+};
+
 class CPeripheral;
 using PeripheralPtr = std::shared_ptr<CPeripheral>;
 using PeripheralVector = std::vector<PeripheralPtr>;
@@ -136,6 +157,23 @@ struct PeripheralDeviceMapping
 class PeripheralTypeTranslator
 {
 public:
+  static const char* BatteryStateToString(PeripheralBatteryState state)
+  {
+    switch (state)
+    {
+      case PeripheralBatteryState::DISCHARGING:
+        return "discharging";
+      case PeripheralBatteryState::CHARGING:
+        return "charging";
+      case PeripheralBatteryState::FULL:
+        return "full";
+      case PeripheralBatteryState::WIRED:
+        return "wired";
+      default:
+        return "";
+    }
+  }
+
   static const char* TypeToString(const PeripheralType type)
   {
     switch (type)

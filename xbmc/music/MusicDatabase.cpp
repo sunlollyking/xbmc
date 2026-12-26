@@ -39,7 +39,8 @@
 #include "guilib/guiinfo/GUIInfoLabels.h"
 #include "imagefiles/ImageFileURL.h"
 #include "interfaces/AnnouncementManager.h"
-#include "language/LangInfo.h"
+#include "language/Language.h"
+#include "media/LibraryQuery.h"
 #include "messaging/helpers/DialogHelper.h"
 #include "messaging/helpers/DialogOKHelper.h"
 #include "music/MusicDbPaths.h"
@@ -52,7 +53,6 @@
 #ifdef HAS_OPTICAL_DRIVE
 #include "network/cddb.h"
 #endif // HAS_OPTICAL_DRIVE
-#include "playlists/SmartPlayList.h"
 #include "profiles/ProfileManager.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/MediaSourceSettings.h"
@@ -69,6 +69,7 @@
 #include "utils/Random.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
+#include "utils/XBMCTinyXML2.h"
 #include "utils/XMLUtils.h"
 #include "utils/log.h"
 
@@ -102,24 +103,19 @@ constexpr size_t MIN_FULL_SEARCH_LENGTH = 3;
 
 void AnnounceRemove(MEDIA::TYPE content, int id)
 {
-  CVariant data;
-  data["type"] = NameOf(content);
-  data["id"] = id;
-  if (CMusicLibraryQueue::GetInstance().IsScanningLibrary())
-    data["transaction"] = true;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnRemove", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Remove{
+          content, id, CMusicLibraryQueue::GetInstance().IsScanningLibrary()}});
 }
 
 void AnnounceUpdate(MEDIA::TYPE content, int id, bool added = false)
 {
-  CVariant data;
-  data["type"] = NameOf(content);
-  data["id"] = id;
-  if (CMusicLibraryQueue::GetInstance().IsScanningLibrary())
-    data["transaction"] = true;
-  if (added)
-    data["added"] = true;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnUpdate", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Update{
+          .type = content,
+          .id = id,
+          .transaction = CMusicLibraryQueue::GetInstance().IsScanningLibrary(),
+          .added = added}});
 }
 
 class CTemporaryTable
@@ -1262,14 +1258,19 @@ int CMusicDatabase::AddSong(const int idSong,
 
 bool CMusicDatabase::GetSong(int idSong, CSong& song)
 {
+  return TryGetSong(idSong, song) == GetResult::Ok;
+}
+
+CMusicDatabase::GetResult CMusicDatabase::TryGetSong(int idSong, CSong& song)
+{
   try
   {
     song.Clear();
 
     if (nullptr == m_pDB)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS)
-      return false;
+      return GetResult::Error;
 
     std::string strSQL =
         PrepareSQL("SELECT songview.*,songartistview.* FROM songview "
@@ -1279,12 +1280,12 @@ bool CMusicDatabase::GetSong(int idSong, CSong& song)
                    idSong);
 
     if (!m_pDS->query(strSQL))
-      return false;
+      return GetResult::Error;
     int iRowsFound = m_pDS->num_rows();
     if (iRowsFound == 0)
     {
       m_pDS->close();
-      return false;
+      return GetResult::NotFound;
     }
 
     int songArtistOffset = song_enumCount;
@@ -1303,14 +1304,14 @@ bool CMusicDatabase::GetSong(int idSong, CSong& song)
       m_pDS->next();
     }
     m_pDS->close(); // cleanup recordset data
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idSong);
   }
 
-  return false;
+  return GetResult::Error;
 }
 
 bool CMusicDatabase::UpdateSong(CSong& song, bool bArtists /*= true*/, bool bArtistLinks /*= true*/)
@@ -1656,15 +1657,25 @@ int CMusicDatabase::UpdateAlbum(int idAlbum,
 
 bool CMusicDatabase::GetAlbum(int idAlbum, CAlbum& album, bool getSongs /* = true */)
 {
+  if (TryGetAlbum(idAlbum, album, getSongs) != GetResult::Ok)
+    return false;
+
+  return !getSongs || !album.songs.empty();
+}
+
+CMusicDatabase::GetResult CMusicDatabase::TryGetAlbum(int idAlbum,
+                                                      CAlbum& album,
+                                                      bool getSongs /* = true */)
+{
   try
   {
     if (nullptr == m_pDB)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS)
-      return false;
+      return GetResult::Error;
 
     if (idAlbum == -1)
-      return false; // not in the database
+      return GetResult::NotFound; // not in the database
 
     //Get album, song and album song info data using separate queries/datasets because we can have
     //multiple roles per artist for songs and that makes a single combined join impractical
@@ -1679,11 +1690,11 @@ bool CMusicDatabase::GetAlbum(int idAlbum, CAlbum& album, bool getSongs /* = tru
 
     CLog::Log(LOGDEBUG, "{}", sql);
     if (!m_pDS->query(sql))
-      return false;
+      return GetResult::Error;
     if (m_pDS->num_rows() == 0)
     {
       m_pDS->close();
-      return false;
+      return GetResult::NotFound;
     }
 
     int albumArtistOffset = album_enumCount;
@@ -1714,11 +1725,11 @@ bool CMusicDatabase::GetAlbum(int idAlbum, CAlbum& album, bool getSongs /* = tru
 
       CLog::Log(LOGDEBUG, "{}", sql);
       if (!m_pDS->query(sql))
-        return false;
+        return GetResult::Error;
       if (m_pDS->num_rows() == 0) //Album with no songs
       {
         m_pDS->close();
-        return false;
+        return GetResult::Ok;
       }
 
       int songArtistOffset = song_enumCount;
@@ -1747,14 +1758,14 @@ bool CMusicDatabase::GetAlbum(int idAlbum, CAlbum& album, bool getSongs /* = tru
       m_pDS->close(); // cleanup recordset data
     }
 
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idAlbum);
   }
 
-  return false;
+  return GetResult::Error;
 }
 
 bool CMusicDatabase::ClearAlbumLastScrapedTime(int idAlbum)
@@ -2133,18 +2144,25 @@ bool CMusicDatabase::UpdateArtistScrapedMBID(int idArtist,
 
 bool CMusicDatabase::GetArtist(int idArtist, CArtist& artist, bool fetchAll /* = false */)
 {
+  return TryGetArtist(idArtist, artist, fetchAll) == GetResult::Ok;
+}
+
+CMusicDatabase::GetResult CMusicDatabase::TryGetArtist(int idArtist,
+                                                       CArtist& artist,
+                                                       bool fetchAll /* = false */)
+{
   try
   {
     auto start = std::chrono::steady_clock::now();
     if (nullptr == m_pDB)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS2)
-      return false;
+      return GetResult::Error;
 
     if (idArtist == -1)
-      return false; // not in the database
+      return GetResult::NotFound; // not in the database
 
     std::string strSQL;
     if (fetchAll)
@@ -2156,11 +2174,11 @@ bool CMusicDatabase::GetArtist(int idArtist, CArtist& artist, bool fetchAll /* =
       strSQL = PrepareSQL("SELECT * FROM artistview WHERE artistview.idArtist = %i", idArtist);
 
     if (!m_pDS->query(strSQL))
-      return false;
+      return GetResult::Error;
     if (m_pDS->num_rows() == 0)
     {
       m_pDS->close();
-      return false;
+      return GetResult::NotFound;
     }
     std::string debugSQL = strSQL + " - ";
     int discographyOffset = artist_enumCount;
@@ -2212,44 +2230,49 @@ bool CMusicDatabase::GetArtist(int idArtist, CArtist& artist, bool fetchAll /* =
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
 
     CLog::LogF(LOGDEBUG, "{} - took {} ms", debugSQL, duration.count());
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idArtist);
   }
 
-  return false;
+  return GetResult::Error;
 }
 
 bool CMusicDatabase::GetArtistExists(int idArtist)
 {
+  return TryGetArtistExists(idArtist) == GetResult::Ok;
+}
+
+CMusicDatabase::GetResult CMusicDatabase::TryGetArtistExists(int idArtist)
+{
   try
   {
     if (nullptr == m_pDB)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS)
-      return false;
+      return GetResult::Error;
 
     std::string strSQL =
         PrepareSQL("SELECT 1 FROM artist WHERE artist.idArtist = %i LIMIT 1", idArtist);
 
     if (!m_pDS->query(strSQL))
-      return false;
+      return GetResult::Error;
     if (m_pDS->num_rows() == 0)
     {
       m_pDS->close();
-      return false;
+      return GetResult::NotFound;
     }
     m_pDS->close(); // cleanup recordset data
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idArtist);
   }
 
-  return false;
+  return GetResult::Error;
 }
 
 int CMusicDatabase::GetLastArtist() const
@@ -3206,15 +3229,32 @@ CSong CMusicDatabase::GetSongFromDataset(const dbiplus::sql_record* const record
   return song;
 }
 
-void CMusicDatabase::GetFileItemFromDataset(CFileItem* item, const CMusicDbUrl& baseUrl)
+std::shared_ptr<CFileItem> CMusicDatabase::GetFileItemFromDataset(const CMusicDbUrl& baseUrl)
 {
-  GetFileItemFromDataset(m_pDS->get_sql_record(), item, baseUrl);
+  return GetFileItemFromDataset(m_pDS->get_sql_record(), baseUrl);
 }
 
-void CMusicDatabase::GetFileItemFromDataset(const dbiplus::sql_record* const record,
-                                            CFileItem* item,
-                                            const CMusicDbUrl& baseUrl) const
+std::shared_ptr<CFileItem> CMusicDatabase::GetFileItemFromDataset(
+    const dbiplus::sql_record* const record, const CMusicDbUrl& baseUrl) const
 {
+  std::string strRealPath = URIUtils::AddFileToFolder(record->at(song_strPath).get_asString(),
+                                                      record->at(song_strFileName).get_asString());
+  const std::string title{record->at(song_strTitle).get_asString()};
+  std::shared_ptr<CFileItem> item;
+  // Get filename with full path
+  if (!baseUrl.IsValid())
+    item = std::make_shared<CFileItem>(strRealPath, title);
+  else
+  {
+    CMusicDbUrl itemUrl = baseUrl;
+    std::string strFileName = record->at(song_strFileName).get_asString();
+    std::string strExt = URIUtils::GetExtension(strFileName);
+    std::string path = StringUtils::Format("{}{}", record->at(song_idSong).get_asInt(), strExt);
+    itemUrl.AppendPath(path);
+    item = std::make_shared<CFileItem>(itemUrl.ToString(), title);
+    item->SetDynPath(strRealPath);
+  }
+
   // get the artist string from songview (not the song_artist and artist tables)
   item->GetMusicInfoTag()->SetArtistDesc(record->at(song_strArtists).get_asString());
   // get the artist sort name string from songview (not the song_artist and artist tables)
@@ -3231,7 +3271,6 @@ void CMusicDatabase::GetFileItemFromDataset(const dbiplus::sql_record* const rec
   item->GetMusicInfoTag()->SetReleaseDate(record->at(song_strReleaseDate).get_asString());
   item->GetMusicInfoTag()->SetTitle(record->at(song_strTitle).get_asString());
   item->GetMusicInfoTag()->SetDiscSubtitle(record->at(song_strDiscSubtitle).get_asString());
-  item->SetLabel(record->at(song_strTitle).get_asString());
   item->SetStartOffset(record->at(song_iStartOffset).get_asInt64());
   item->SetProperty(ITEM::PROPERTY::ITEM_START, item->GetStartOffset());
   item->SetEndOffset(record->at(song_iEndOffset).get_asInt64());
@@ -3247,8 +3286,6 @@ void CMusicDatabase::GetFileItemFromDataset(const dbiplus::sql_record* const rec
   item->GetMusicInfoTag()->SetDateAdded(record->at(song_dateAdded).get_asString());
   item->GetMusicInfoTag()->SetDateNew(record->at(song_dateNew).get_asString());
   item->GetMusicInfoTag()->SetDateUpdated(record->at(song_dateModified).get_asString());
-  std::string strRealPath = URIUtils::AddFileToFolder(record->at(song_strPath).get_asString(),
-                                                      record->at(song_strFileName).get_asString());
   item->GetMusicInfoTag()->SetURL(strRealPath);
   item->GetMusicInfoTag()->SetCompilation(record->at(song_bCompilation).get_asInt() == 1);
   item->GetMusicInfoTag()->SetBoxset(record->at(song_bBoxedSet).get_asInt() == 1);
@@ -3268,19 +3305,7 @@ void CMusicDatabase::GetFileItemFromDataset(const dbiplus::sql_record* const rec
   item->GetMusicInfoTag()->SetSongVideoURL(record->at(song_songVideoURL).get_asString());
 
   item->GetMusicInfoTag()->SetLoaded(true);
-  // Get filename with full path
-  if (!baseUrl.IsValid())
-    item->SetPath(strRealPath);
-  else
-  {
-    CMusicDbUrl itemUrl = baseUrl;
-    std::string strFileName = record->at(song_strFileName).get_asString();
-    std::string strExt = URIUtils::GetExtension(strFileName);
-    std::string path = StringUtils::Format("{}{}", record->at(song_idSong).get_asInt(), strExt);
-    itemUrl.AppendPath(path);
-    item->SetPath(itemUrl.ToString());
-    item->SetDynPath(strRealPath);
-  }
+  return item;
 }
 
 void CMusicDatabase::GetFileItemFromArtistCredits(std::vector<CArtistCredit>& artistCredits,
@@ -3476,13 +3501,18 @@ bool CMusicDatabase::GetSongByFileName(const std::string& strFileNameAndPath,
   SplitPath(strFileNameAndPath, strPath, strFileName);
   URIUtils::AddSlashAtEnd(strPath);
 
-  std::string strSQL = PrepareSQL("SELECT idSong FROM songview "
-                                  "WHERE strFileName='%s' AND strPath='%s'",
-                                  strFileName.c_str(), strPath.c_str());
-  if (startOffset)
-    strSQL += PrepareSQL(" AND iStartOffset=%" PRIi64, startOffset);
+  const std::string where{
+      PrepareSQL("WHERE strFileName='%s' AND strPath='%s'", strFileName.c_str(), strPath.c_str())};
+  const std::string strSQL{"SELECT idSong FROM songview " + where};
 
-  int idSong = GetSingleValueInt(strSQL);
+  // The tracks of a cue sheet share their file and are told apart by their start offset. Any other
+  // start offset is where playback of a file's only song starts, or the request to resume it.
+  int idSong{startOffset > 0
+                 ? GetSingleValueInt(strSQL + PrepareSQL(" AND iStartOffset=%" PRIi64, startOffset))
+                 : 0};
+  if (idSong <= 0 &&
+      (startOffset <= 0 || GetSingleValueInt("SELECT COUNT(1) FROM songview " + where) == 1))
+    idSong = GetSingleValueInt(strSQL);
   if (idSong > 0)
     return GetSong(idSong, song);
 
@@ -3642,9 +3672,7 @@ bool CMusicDatabase::GetTop100(const std::string& strBaseDir, CFileItemList& ite
     items.Reserve(iRowsFound);
     while (!m_pDS->eof())
     {
-      auto item{std::make_shared<CFileItem>()};
-      GetFileItemFromDataset(item.get(), baseUrl);
-      items.Add(std::move(item));
+      items.Add(GetFileItemFromDataset(baseUrl));
       m_pDS->next();
     }
 
@@ -3753,9 +3781,7 @@ bool CMusicDatabase::GetTop100AlbumSongs(const std::string& strBaseDir, CFileIte
     items.Reserve(iRowsFound);
     while (!m_pDS->eof())
     {
-      auto item{std::make_shared<CFileItem>()};
-      GetFileItemFromDataset(item.get(), baseUrl);
-      items.Add(std::move(item));
+      items.Add(GetFileItemFromDataset(baseUrl));
       m_pDS->next();
     }
 
@@ -3900,9 +3926,7 @@ bool CMusicDatabase::GetRecentlyPlayedAlbumSongs(const std::string& strBaseDir,
           artistCredits.clear();
         }
         songId = record->at(song_idSong).get_asInt();
-        auto item{std::make_shared<CFileItem>()};
-        GetFileItemFromDataset(record, item.get(), baseUrl);
-        items.Add(std::move(item));
+        items.Add(GetFileItemFromDataset(record, baseUrl));
       }
       // Get song artist credits and contributors
       if (idSongArtistRole == ROLE_ARTIST)
@@ -4053,9 +4077,7 @@ bool CMusicDatabase::GetRecentlyAddedAlbumSongs(const std::string& strBaseDir,
           artistCredits.clear();
         }
         songId = record->at(song_idSong).get_asInt();
-        auto item{std::make_shared<CFileItem>()};
-        GetFileItemFromDataset(record, item.get(), baseUrl);
-        items.Add(std::move(item));
+        items.Add(GetFileItemFromDataset(record, baseUrl));
       }
       // Get song artist credits and contributors
       if (idSongArtistRole == ROLE_ARTIST)
@@ -4093,7 +4115,21 @@ void CMusicDatabase::IncrementPlayCount(const CFileItem& item)
     if (nullptr == m_pDS)
       return;
 
-    int idSong = GetSongIDFromPath(item.GetPath());
+    // The tracks of a cue sheet share their file as their path, so only their tag or their start
+    // offset tells them apart
+    const CMusicInfoTag* tag{item.HasMusicInfoTag() ? item.GetMusicInfoTag() : nullptr};
+    int idSong{-1};
+    if (tag && tag->GetMediaType() == MEDIA::TYPE::SONG && tag->GetDatabaseId() > 0)
+    {
+      idSong = tag->GetDatabaseId();
+    }
+    else
+    {
+      CSong song;
+      if (!GetSongByFileName(item.GetPath(), song, item.GetStartOffset()))
+        return;
+      idSong = song.idSong;
+    }
     std::string strDateNow = CDateTime::GetCurrentDateTime().GetAsDBDateTime();
     std::string sql = PrepareSQL("UPDATE song SET iTimesPlayed = iTimesPlayed+1, lastplayed ='%s' "
                                  "WHERE idSong=%i",
@@ -4231,9 +4267,7 @@ bool CMusicDatabase::SearchSongs(const std::string& search, CFileItemList& items
 
     while (!m_pDS->eof())
     {
-      auto item{std::make_shared<CFileItem>()};
-      GetFileItemFromDataset(item.get(), baseUrl);
-      items.Add(std::move(item));
+      items.Add(GetFileItemFromDataset(baseUrl));
       m_pDS->next();
     }
 
@@ -4658,7 +4692,8 @@ int CMusicDatabase::Cleanup(CGUIDialogProgress* progressDialog /*= nullptr*/)
   std::chrono::seconds duration;
   auto time = std::chrono::steady_clock::now();
   CLog::Log(LOGINFO, "Starting musicdatabase cleanup ...");
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnCleanStarted");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanStarted{}});
 
   BeginTransaction();
   SetLibraryLastCleaned();
@@ -4799,7 +4834,8 @@ int CMusicDatabase::Cleanup(CGUIDialogProgress* progressDialog /*= nullptr*/)
   duration =
       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - time);
   CLog::Log(LOGINFO, "Cleaning musicdatabase done. Operation took {}s", duration.count());
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnCleanFinished");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanFinished{}});
 
   if (!Compress(false))
   {
@@ -4811,7 +4847,8 @@ error:
   RollbackTransaction();
   // Recreate DELETE triggers on song_artist and album_artist
   CreateRemovedLinkTriggers();
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnCleanFinished");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanFinished{}});
   return ret;
 }
 
@@ -5139,14 +5176,13 @@ bool CMusicDatabase::GetGenresNav(const std::string& strBaseDir,
     // get data from returned rows
     while (!m_pDS->eof())
     {
-      auto pItem{std::make_shared<CFileItem>(m_pDS->fv("genre.strGenre").get_asString())};
-      pItem->GetMusicInfoTag()->SetGenre(m_pDS->fv("genre.strGenre").get_asString());
-      pItem->GetMusicInfoTag()->SetDatabaseId(m_pDS->fv("genre.idGenre").get_asInt(), "genre");
-
       CMusicDbUrl itemUrl = musicUrl;
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv("genre.idGenre").get_asInt());
       itemUrl.AppendPath(strDir);
-      pItem->SetPath(itemUrl.ToString());
+      auto pItem{std::make_shared<CFileItem>(itemUrl.ToString(),
+                                             m_pDS->fv("genre.strGenre").get_asString())};
+      pItem->GetMusicInfoTag()->SetGenre(m_pDS->fv("genre.strGenre").get_asString());
+      pItem->GetMusicInfoTag()->SetDatabaseId(m_pDS->fv("genre.idGenre").get_asInt(), "genre");
 
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
@@ -5256,15 +5292,14 @@ bool CMusicDatabase::GetSourcesNav(const std::string& strBaseDir,
     // get data from returned rows
     while (!m_pDS->eof())
     {
-      auto pItem{std::make_shared<CFileItem>(m_pDS->fv("source.strName").get_asString())};
-      pItem->GetMusicInfoTag()->SetTitle(m_pDS->fv("source.strName").get_asString());
-      pItem->GetMusicInfoTag()->SetDatabaseId(m_pDS->fv("source.idSource").get_asInt(), "source");
-
       CMusicDbUrl itemUrl = musicUrl;
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv("source.idSource").get_asInt());
       itemUrl.AppendPath(strDir);
       itemUrl.AddOption("sourceid", m_pDS->fv("source.idSource").get_asInt());
-      pItem->SetPath(itemUrl.ToString());
+      auto pItem{std::make_shared<CFileItem>(itemUrl.ToString(),
+                                             m_pDS->fv("source.strName").get_asString())};
+      pItem->GetMusicInfoTag()->SetTitle(m_pDS->fv("source.strName").get_asString());
+      pItem->GetMusicInfoTag()->SetDatabaseId(m_pDS->fv("source.idSource").get_asInt(), "source");
 
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
@@ -5335,19 +5370,17 @@ bool CMusicDatabase::GetYearsNav(const std::string& strBaseDir,
     // get data from returned rows
     while (!m_pDS->eof())
     {
-      auto pItem{std::make_shared<CFileItem>(m_pDS->fv(0).get_asString())};
-      pItem->GetMusicInfoTag()->SetYear(m_pDS->fv(0).get_asInt());
-      if (useOriginalYears)
-        pItem->GetMusicInfoTag()->SetDatabaseId(-1, "originalyear");
-      else
-        pItem->GetMusicInfoTag()->SetDatabaseId(-1, "year");
-
       CMusicDbUrl itemUrl = musicUrl;
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv(0).get_asInt());
       itemUrl.AppendPath(strDir);
       if (useOriginalYears)
         itemUrl.AddOption("useoriginalyear", true);
-      pItem->SetPath(itemUrl.ToString());
+      auto pItem{std::make_shared<CFileItem>(itemUrl.ToString(), m_pDS->fv(0).get_asString())};
+      pItem->GetMusicInfoTag()->SetYear(m_pDS->fv(0).get_asInt());
+      if (useOriginalYears)
+        pItem->GetMusicInfoTag()->SetDatabaseId(-1, "originalyear");
+      else
+        pItem->GetMusicInfoTag()->SetDatabaseId(-1, "year");
 
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
@@ -5406,14 +5439,13 @@ bool CMusicDatabase::GetRolesNav(const std::string& strBaseDir,
     while (!m_pDS->eof())
     {
       std::string labelValue = m_pDS->fv("role.strRole").get_asString();
-      auto pItem{std::make_shared<CFileItem>(labelValue)};
-      pItem->GetMusicInfoTag()->SetTitle(labelValue);
-      pItem->GetMusicInfoTag()->SetDatabaseId(m_pDS->fv("role.idRole").get_asInt(), "role");
       CMusicDbUrl itemUrl = musicUrl;
       std::string strDir = StringUtils::Format("{}/", m_pDS->fv("role.idRole").get_asInt());
       itemUrl.AppendPath(strDir);
       itemUrl.AddOption("roleid", m_pDS->fv("role.idRole").get_asInt());
-      pItem->SetPath(itemUrl.ToString());
+      auto pItem{std::make_shared<CFileItem>(itemUrl.ToString(), labelValue)};
+      pItem->GetMusicInfoTag()->SetTitle(labelValue);
+      pItem->GetMusicInfoTag()->SetDatabaseId(m_pDS->fv("role.idRole").get_asInt(), "role");
 
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
@@ -5510,12 +5542,10 @@ bool CMusicDatabase::GetCommonNav(const std::string& strBaseDir,
     while (!m_pDS->eof())
     {
       std::string labelValue = m_pDS->fv(labelField.c_str()).get_asString();
-      auto pItem{std::make_shared<CFileItem>(labelValue)};
-
       CMusicDbUrl itemUrl = musicUrl;
       std::string strDir = StringUtils::Format("{}/", labelValue);
       itemUrl.AppendPath(strDir);
-      pItem->SetPath(itemUrl.ToString());
+      auto pItem{std::make_shared<CFileItem>(itemUrl.ToString(), labelValue)};
 
       pItem->SetFolder(true);
       items.Add(std::move(pItem));
@@ -5741,12 +5771,10 @@ bool CMusicDatabase::GetArtistsByWhere(const std::string& strBaseDir,
       try
       {
         CArtist artist = GetArtistFromDataset(record, false);
-        auto pItem{std::make_shared<CFileItem>(artist)};
-
         CMusicDbUrl itemUrl = musicUrl;
         std::string path = StringUtils::Format("{}/", artist.idArtist);
         itemUrl.AppendPath(path);
-        pItem->SetPath(itemUrl.ToString());
+        auto pItem{std::make_shared<CFileItem>(itemUrl.ToString(), artist)};
 
         pItem->GetMusicInfoTag()->SetDatabaseId(artist.idArtist, MEDIA::TYPE::ARTIST);
         // Set icon now to avoid slow per item processing in FillInDefaultIcon later
@@ -6419,8 +6447,7 @@ bool CMusicDatabase::GetSongsFullByWhere(const std::string& baseDir,
             artistCredits.clear();
           }
           songId = record->at(song_idSong).get_asInt();
-          auto item{std::make_shared<CFileItem>()};
-          GetFileItemFromDataset(record, item.get(), musicUrl);
+          auto item{GetFileItemFromDataset(record, musicUrl)};
           //! @todo remove hack to use program count for sorting by database returned order
           count++;
           item->SetProgramCount(count);
@@ -8345,7 +8372,7 @@ std::string CMusicDatabase::GetIgnoreArticleSQL(const std::string& strField) con
     WHEN strArtist LIKE 'an ' OR strArtist LIKE 'an.' strArtist LIKE 'an_' ESCAPE '_'
     THEN SUBSTR(strArtist, 4)
   */
-  const CLangInfo::Tokens sortTokens = g_langInfo.GetSortTokens();
+  const auto& sortTokens = KODI::LANGUAGE::CLanguage::GetInstance().SortTokens();
   std::string sortclause;
   size_t tokenlength = 0;
   std::string strWhen;
@@ -9555,6 +9582,11 @@ std::string CMusicDatabase::GetArtistsLastModified() const
   return GetSingleValue("SELECT MAX(dateModified) FROM artist");
 }
 
+int CMusicDatabase::GetAlbumNamesCount() const
+{
+  return GetSingleValueInt("songview", "count(distinct strAlbum)");
+}
+
 unsigned int CMusicDatabase::GetRandomSongIDs(const Filter& filter,
                                               std::vector<std::pair<int, int>>& songIDs)
 {
@@ -10384,12 +10416,12 @@ bool CMusicDatabase::GetSources(CFileItemList& items)
           sourcePaths.clear();
         }
         idSource = m_pDS->fv("source.idSource").get_asInt();
-        auto pItem{std::make_shared<CFileItem>(m_pDS->fv("source.strName").get_asString())};
+        // Set item path as source URL encoded multipath too
+        auto pItem{std::make_shared<CFileItem>(m_pDS->fv("source.strMultiPath").get_asString(),
+                                               m_pDS->fv("source.strName").get_asString())};
         pItem->GetMusicInfoTag()->SetDatabaseId(idSource, "source");
         // Set tag URL for "file" property in AudioLibary processing
         pItem->GetMusicInfoTag()->SetURL(m_pDS->fv("source.strMultipath").get_asString());
-        // Set item path as source URL encoded multipath too
-        pItem->SetPath(m_pDS->fv("source.strMultiPath").get_asString());
 
         pItem->SetFolder(true);
         items.Add(std::move(pItem));
@@ -10656,6 +10688,18 @@ int CMusicDatabase::GetArtistByName(const std::string& strArtist)
     CLog::LogF(LOGERROR, "failed");
   }
   return -1;
+}
+
+bool CMusicDatabase::GetArtistArtByName(const std::string& name, KODI::ART::Artwork& art)
+{
+  const int idArtist{GetArtistByName(name)};
+  return idArtist >= 0 && GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, art);
+}
+
+std::string CMusicDatabase::GetArtistArtByName(const std::string& name, const std::string& artType)
+{
+  const int idArtist{GetArtistByName(name)};
+  return idArtist >= 0 ? GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, artType) : std::string{};
 }
 
 int CMusicDatabase::GetArtistByMatch(const CArtist& artist)
@@ -11112,11 +11156,11 @@ bool CMusicDatabase::GetGenresJSON(CFileItemList& items, bool bSources)
         }
         idGenre = m_pDS->fv("genre.idGenre").get_asInt();
         std::string strGenre = m_pDS->fv("genre.strGenre").get_asString();
-        auto pItem{std::make_shared<CFileItem>(strGenre)};
+        auto pItem{std::make_shared<CFileItem>(
+            StringUtils::Format("{}{}/", MUSIC::DB_PATH::GENRES, idGenre), strGenre)};
         pItem->GetMusicInfoTag()->SetTitle(strGenre);
         pItem->GetMusicInfoTag()->SetGenre(strGenre);
         pItem->GetMusicInfoTag()->SetDatabaseId(idGenre, "genre");
-        pItem->SetPath(StringUtils::Format("{}{}/", MUSIC::DB_PATH::GENRES, idGenre));
         pItem->SetFolder(true);
         items.Add(std::move(pItem));
       }
@@ -11664,38 +11708,55 @@ bool CMusicDatabase::SetScraper(int id,
   try
   {
     BeginTransaction();
-    // Fetch current info settings for item, 0 => default is used
-    if (content == ADDON::ContentType::ARTISTS)
-      strSQL = "SELECT idInfoSetting FROM artist WHERE idArtist = %i";
-    else
-      strSQL = "SELECT idInfoSetting FROM album WHERE idAlbum = %i";
-    strSQL = PrepareSQL(strSQL, id);
-    m_pDS->query(strSQL);
-    if (m_pDS->num_rows() > 0)
-      idSetting = m_pDS->fv("idInfoSetting").get_asInt();
-    m_pDS->close();
 
-    if (idSetting < 1)
-    { // Add new info setting
-      strSQL = "INSERT INTO infosetting (strScraperPath, strSettings) values ('%s','%s')";
-      strSQL = PrepareSQL(strSQL, scraper->ID().c_str(), scraper->GetPathSettings().c_str());
-      m_pDS->exec(strSQL);
-      idSetting = static_cast<int>(m_pDS->lastinsertid());
-
+    if (!scraper)
+    {
+      // Clear any specific settings (0 => default scraper used)
       if (content == ADDON::ContentType::ARTISTS)
         strSQL = "UPDATE artist SET idInfoSetting = %i WHERE idArtist = %i";
       else
         strSQL = "UPDATE album SET idInfoSetting = %i WHERE idAlbum = %i";
-      strSQL = PrepareSQL(strSQL, idSetting, id);
+      strSQL = PrepareSQL(strSQL, 0, id);
       m_pDS->exec(strSQL);
+
+      //Remove orphaned settings
+      CleanupInfoSettings();
     }
     else
-    { // Update info setting
-      strSQL = "UPDATE infosetting SET strScraperPath = '%s', strSettings = '%s' "
-               "WHERE idSetting = %i";
-      strSQL =
-          PrepareSQL(strSQL, scraper->ID().c_str(), scraper->GetPathSettings().c_str(), idSetting);
-      m_pDS->exec(strSQL);
+    {
+      // Fetch current info settings for item, 0 => default is used
+      if (content == ADDON::ContentType::ARTISTS)
+        strSQL = "SELECT idInfoSetting FROM artist WHERE idArtist = %i";
+      else
+        strSQL = "SELECT idInfoSetting FROM album WHERE idAlbum = %i";
+      strSQL = PrepareSQL(strSQL, id);
+      m_pDS->query(strSQL);
+      if (m_pDS->num_rows() > 0)
+        idSetting = m_pDS->fv("idInfoSetting").get_asInt();
+      m_pDS->close();
+
+      if (idSetting < 1)
+      { // Add new info setting
+        strSQL = "INSERT INTO infosetting (strScraperPath, strSettings) values ('%s','%s')";
+        strSQL = PrepareSQL(strSQL, scraper->ID().c_str(), scraper->GetPathSettings().c_str());
+        m_pDS->exec(strSQL);
+        idSetting = static_cast<int>(m_pDS->lastinsertid());
+
+        if (content == ADDON::ContentType::ARTISTS)
+          strSQL = "UPDATE artist SET idInfoSetting = %i WHERE idArtist = %i";
+        else
+          strSQL = "UPDATE album SET idInfoSetting = %i WHERE idAlbum = %i";
+        strSQL = PrepareSQL(strSQL, idSetting, id);
+        m_pDS->exec(strSQL);
+      }
+      else
+      { // Update info setting
+        strSQL = "UPDATE infosetting SET strScraperPath = '%s', strSettings = '%s' "
+                 "WHERE idSetting = %i";
+        strSQL = PrepareSQL(strSQL, scraper->ID().c_str(), scraper->GetPathSettings().c_str(),
+                            idSetting);
+        m_pDS->exec(strSQL);
+      }
     }
     CommitTransaction();
     return true;
@@ -11913,16 +11974,15 @@ void CMusicDatabase::ExportToXML(const CLibExportSettings& settings,
       return;
 
     // Create our xml document
-    CXBMCTinyXML xmlDoc;
-    TiXmlDeclaration decl("1.0", "UTF-8", "yes");
-    xmlDoc.InsertEndChild(decl);
-    TiXmlNode* pMain = nullptr;
+    constexpr const char* declaration{R"(xml version="1.0" encoding="UTF-8" standalone="yes")"};
+    CXBMCTinyXML2 xmlDoc;
+    xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
+    tinyxml2::XMLNode* pMain = nullptr;
     if ((settings.IsToLibFolders() || settings.IsSeparateFiles()) && !artistfoldersonly)
       pMain = &xmlDoc;
     else if (settings.IsSingleFile())
     {
-      TiXmlElement xmlMainElement("musicdb");
-      pMain = xmlDoc.InsertEndChild(xmlMainElement);
+      pMain = xmlDoc.InsertEndChild(xmlDoc.NewElement("musicdb"));
     }
 
     if (settings.IsItemExported(ELIBEXPORT_ALBUMS) && !artistfoldersonly)
@@ -12055,7 +12115,7 @@ void CMusicDatabase::ExportToXML(const CLibExportSettings& settings,
               }
             }
             xmlDoc.Clear();
-            xmlDoc.InsertEndChild(decl); // TiXmlDeclaration ("1.0", "UTF-8", "yes")
+            xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
           }
         }
 
@@ -12138,9 +12198,9 @@ void CMusicDatabase::ExportToXML(const CLibExportSettings& settings,
 
           if (GetArtForItem(artist.idArtist, MEDIA::TYPE::ARTIST, artwork))
           { // append to the XML
-            TiXmlElement additionalNode("art");
+            tinyxml2::XMLElement* additionalNode = xmlDoc.NewElement("art");
             for (const auto& [type, url] : artwork)
-              XMLUtils::SetString(&additionalNode, type.c_str(), url);
+              XMLUtils::SetString(additionalNode, type.c_str(), url);
             pMain->LastChild()->InsertEndChild(additionalNode);
           }
         }
@@ -12196,7 +12256,7 @@ void CMusicDatabase::ExportToXML(const CLibExportSettings& settings,
                 }
               }
               xmlDoc.Clear();
-              xmlDoc.InsertEndChild(decl); // TiXmlDeclaration ("1.0", "UTF-8", "yes")
+              xmlDoc.InsertEndChild(xmlDoc.NewDeclaration(declaration));
             }
           }
         }
@@ -12220,12 +12280,11 @@ void CMusicDatabase::ExportToXML(const CLibExportSettings& settings,
             strFolder, "kodi_musicdb" + CDateTime::GetCurrentDateTime().GetAsSaveString() + ".xml");
       xmlDoc.SaveFile(xmlFile);
 
-      CVariant data;
-      data["file"] = xmlFile;
+      ANNOUNCEMENT::EVENT::LIBRARY::Export exported{.file = xmlFile};
       if (iFailCount > 0)
-        data["failcount"] = iFailCount;
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnExport",
-                                                         data);
+        exported.failCount = iFailCount;
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::AudioLibraryEvent{std::move(exported)});
     }
   }
   catch (...)
@@ -12244,7 +12303,7 @@ void CMusicDatabase::ExportToXML(const CLibExportSettings& settings,
             CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(15011), iFailCount)});
 }
 
-bool CMusicDatabase::ExportSongHistory(TiXmlNode* pNode, CGUIDialogProgress* progressDialog)
+bool CMusicDatabase::ExportSongHistory(tinyxml2::XMLNode* pNode, CGUIDialogProgress* progressDialog)
 {
   try
   {
@@ -12264,8 +12323,7 @@ bool CMusicDatabase::ExportSongHistory(TiXmlNode* pNode, CGUIDialogProgress* pro
     int current = 0;
     while (!m_pDS->eof())
     {
-      TiXmlElement songElement("song");
-      TiXmlNode* song = pNode->InsertEndChild(songElement);
+      tinyxml2::XMLNode* song = pNode->InsertEndChild(pNode->GetDocument()->NewElement("song"));
 
       XMLUtils::SetInt(song, "idsong", m_pDS->fv("idSong").get_asInt());
       XMLUtils::SetString(song, "artistdesc", m_pDS->fv("strArtistDisp").get_asString());
@@ -13173,37 +13231,40 @@ bool CMusicDatabase::GetFilter(CDbUrl& musicUrl, Filter& filter, SortDescription
   std::string type = musicUrl.GetType();
   const CUrlOptions::UrlOptions& options = musicUrl.GetOptions();
 
+  const bool useOriginalDate{CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+      CSettings::SETTING_MUSICLIBRARY_USEORIGINALDATE)};
+
   // Check for playlist rules first, they may contain role criteria
   bool hasRoleRules = false;
 
   auto option = options.find("xsp");
   if (option != options.end())
   {
-    PLAYLIST::CSmartPlaylist xsp;
+    MEDIA::CLibraryQuery xsp;
     if (!xsp.LoadFromJson(option->second.asString()))
       return false;
 
-    std::set<std::string, std::less<>> playlists;
-    std::string xspWhere;
-    xspWhere = xsp.GetWhereClause(*this, playlists);
-    hasRoleRules = xsp.GetType() == MEDIA::CONTENT::ARTISTS &&
-                   xspWhere.find("song_artist.idRole = role.idRole") != std::string::npos;
-
-    // Check if the filter playlist matches the item type
-    // Allow for grouping name like "originalyears" and type "years"
-    if (xsp.GetType() == type ||
-        (xsp.GetGroup().find(type) != std::string::npos && !xsp.IsGroupMixed()))
+    // A playlist of video items has no rules for this database
+    const std::optional<MEDIA::TYPE> xspItemType{
+        MEDIA::LIBRARY_QUERY::ItemTypeIn(xsp.GetType(), MEDIA::MediaSection::MUSIC)};
+    if (xspItemType)
     {
-      filter.AppendWhere(xspWhere);
+      const std::optional<std::string> where =
+          xsp.GetWhereClause(*this, *xspItemType, useOriginalDate);
+      if (!where)
+      {
+        return false;
+      }
+      const std::string& xspWhere = *where;
+      hasRoleRules = xsp.GetType() == MEDIA::LIBRARY_QUERY::TYPE::ARTISTS &&
+                     xspWhere.find("song_artist.idRole = role.idRole") != std::string::npos;
 
-      if (xsp.GetLimit() > 0)
-        sorting.limitEnd = xsp.GetLimit();
-      if (xsp.GetOrder() != SortBy::NONE)
-        sorting.sortBy = xsp.GetOrder();
-      sorting.sortOrder = xsp.GetOrderAscending() ? SortOrder::ASCENDING : SortOrder::DESCENDING;
-      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-              CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING))
-        sorting.sortAttributes = SortAttributeIgnoreArticle;
+      if (xsp.AppliesTo(MEDIA::MediaSection::MUSIC, type, false))
+      {
+        filter.AppendWhere(xspWhere);
+        xsp.ApplyOrder(sorting, CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                                    CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING));
+      }
     }
   }
 
@@ -13767,15 +13828,22 @@ bool CMusicDatabase::GetFilter(CDbUrl& musicUrl, Filter& filter, SortDescription
   option = options.find("filter");
   if (option != options.end())
   {
-    PLAYLIST::CSmartPlaylist xspFilter;
+    MEDIA::CLibraryQuery xspFilter;
     if (!xspFilter.LoadFromJson(option->second.asString()))
       return false;
 
     // check if the filter playlist matches the item type
-    if (xspFilter.GetType() == type)
+    const std::optional<MEDIA::TYPE> filterItemType{
+        MEDIA::LIBRARY_QUERY::ItemTypeIn(xspFilter.GetType(), MEDIA::MediaSection::MUSIC)};
+    if (filterItemType && xspFilter.AppliesTo(MEDIA::MediaSection::MUSIC, type, true))
     {
-      std::set<std::string, std::less<>> playlists;
-      filter.AppendWhere(xspFilter.GetWhereClause(*this, playlists));
+      const std::optional<std::string> where =
+          xspFilter.GetWhereClause(*this, *filterItemType, useOriginalDate);
+      if (!where)
+      {
+        return false;
+      }
+      filter.AppendWhere(*where);
     }
     // remove the filter if it doesn't match the item type
     else

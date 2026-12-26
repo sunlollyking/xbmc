@@ -3,8 +3,12 @@ set(SOURCES TestBookmark.cpp
             TestGUIWindowVideoBase.cpp
             TestPlayerControllerActions.cpp
             TestSetInfoTag.cpp
+            TestSetTagLoaderNFO.cpp
             TestStacks.cpp
             TestVideoDatabase.cpp
+            TestVideoDatabaseContentGeometry.cpp
+            TestVideoDatabaseDeclaredAspect.cpp
+            TestVideoDatabaseGetResult.cpp
             TestVideoDatabaseMigration.cpp
             TestVideoDbPaths.cpp
             TestVideoDbUrl.cpp
@@ -14,6 +18,7 @@ set(SOURCES TestBookmark.cpp
             TestVideoInfoScannerExtras.cpp
             TestVideoInfoTag.cpp
             TestVideoItemArtworkHandler.cpp
+            TestVideoLibraryQuery.cpp
             TestVideoStreamSelect.cpp
             TestVideoTagLoaderFFmpeg.cpp
             TestVideoTagLoaderNFO.cpp

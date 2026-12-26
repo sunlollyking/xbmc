@@ -12,6 +12,8 @@
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
+#include "platform/posix/utils/Descriptors.h"
+
 #include <algorithm>
 #include <chrono>
 #include <errno.h>
@@ -52,6 +54,7 @@ bool PingWithCommand(unsigned long remoteIp, unsigned int timeoutMs)
   if (!inet_ntop(AF_INET, &address, host, sizeof(host)))
     return false;
 
+  const long descriptorLimit = KODI::UTILS::POSIX::GetDescriptorLimit();
   const pid_t child = fork();
   if (child < 0)
   {
@@ -64,8 +67,7 @@ bool PingWithCommand(unsigned long remoteIp, unsigned int timeoutMs)
     if (nullFd < 0 || dup2(nullFd, STDIN_FILENO) < 0 || dup2(nullFd, STDOUT_FILENO) < 0 ||
         dup2(nullFd, STDERR_FILENO) < 0)
       _exit(127);
-    if (nullFd > STDERR_FILENO)
-      close(nullFd);
+    KODI::UTILS::POSIX::CloseDescriptorsFrom(STDERR_FILENO + 1, descriptorLimit);
 
     // Avoid ping-specific timeout options; their syntax and resolution vary by implementation.
     execlp("ping", "ping", "-n", "-c", "1", host, static_cast<char*>(nullptr));
@@ -311,7 +313,7 @@ std::vector<std::string> CNetworkLinux::GetNameServers()
   return result;
 }
 
-bool CNetworkLinux::PingHost(unsigned long remote_ip, unsigned int timeout_ms)
+bool CNetworkLinux::IcmpPing(unsigned long remote_ip, const std::chrono::milliseconds timeout)
 {
   CFileHandle fd(socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_ICMP));
   if (!fd)
@@ -319,7 +321,7 @@ bool CNetworkLinux::PingHost(unsigned long remote_ip, unsigned int timeout_ms)
     if (errno == EACCES || errno == EPERM)
     {
       CLog::Log(LOGDEBUG, "ICMP socket permission denied, falling back to ping");
-      return PingWithCommand(remote_ip, timeout_ms);
+      return PingWithCommand(remote_ip, static_cast<unsigned int>(timeout.count()));
     }
     CLog::Log(LOGERROR, "socket failed: {} ({})", strerror(errno), errno);
     return false;
@@ -371,12 +373,12 @@ bool CNetworkLinux::PingHost(unsigned long remote_ip, unsigned int timeout_ms)
   }
 
   event = {};
-  ret = epoll_wait(epfd, &event, 1, timeout_ms);
+  ret = epoll_wait(epfd, &event, 1, static_cast<int>(timeout.count()));
   if (ret < 1)
   {
     if (ret == 0)
     {
-      CLog::Log(LOGERROR, "timed out while waiting to receive ({} ms)", timeout_ms);
+      CLog::Log(LOGERROR, "timed out while waiting to receive ({} ms)", timeout.count());
     }
     else
     {

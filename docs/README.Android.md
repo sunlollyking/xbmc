@@ -68,7 +68,7 @@ sudo apt install autoconf bison build-essential curl default-jdk flex gawk git g
 > If you're running a 32bit Debian/Ubuntu distribution,  remove `lib32stdc++6 lib32z1 lib32z1-dev` from the command.
 
 > [!NOTE]  
-> Gradle 8.0+ requires JDK 17+. Check java version by running `java --version`. If version is < 17, set `JAVA_HOME` environment variable to java 17+ home directory.
+> Kodi's Android build compiles with the Java 21 toolchain, and Gradle needs JDK 17 or later to run. Check the java version by running `java --version`. If it is older than 21, install JDK 21 (`openjdk-21-jdk-headless` on Debian/Ubuntu) and set the `JAVA_HOME` environment variable to its home directory. Without a local JDK 21, Gradle downloads one.
 
 **[back to top](#table-of-contents)**
 
@@ -86,21 +86,20 @@ mkdir -p $HOME/android-tools/android-sdk-linux
 
 Extract Android SDK Command line tools:
 ```
-unzip $HOME/Downloads/commandlinetools-linux-6200805_latest.zip -d $HOME/android-tools/android-sdk-linux/
+unzip $HOME/Downloads/commandlinetools-linux-15859902_latest.zip -d $HOME/android-tools/android-sdk-linux/
 ```
 
 > [!NOTE]  
 > Since we're using the latest SDK Command line tools available, filename can change over time. Adapt the `unzip` command accordingly.
 
 ### 3.2. Configure Android SDK
-Before Android SDK can be used, you need to accept the licenses and configure it:
+Before Android SDK can be used, you need to install the required packages:
 ```
 cd $HOME/android-tools/android-sdk-linux/cmdline-tools/bin
-./sdkmanager --sdk_root=$(pwd)/../.. --licenses
-./sdkmanager --sdk_root=$(pwd)/../.. platform-tools
-./sdkmanager --sdk_root=$(pwd)/../.. "platforms;android-37.0"
-./sdkmanager --sdk_root=$(pwd)/../.. "build-tools;37.0.0"
-./sdkmanager --sdk_root=$(pwd)/../.. "ndk;28.2.13676358"
+```
+
+```
+./android sdk install platform-tools "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358" --sdk=../../
 ```
 
 ### 3.3. Create a key to sign debug APKs
@@ -206,11 +205,6 @@ make -j$(getconf _NPROCESSORS_ONLN)
 --with-platform=<platform>
 ```
   target platform
-
-```
---enable-gplv3=<yes:no>
-```
-  enable gplv3 components. (default is yes)
 
 ```
 --with-target-cflags=<cflags>

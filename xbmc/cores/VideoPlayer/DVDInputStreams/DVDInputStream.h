@@ -16,6 +16,7 @@
 #include "utils/Geometry.h"
 #include "video/VideoInfoTag.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -180,7 +181,9 @@ public:
   virtual std::string GetFileName();
   virtual CURL GetURL();
   virtual ENextStream NextStream() { return NEXTSTREAM_NONE; }
-  virtual void Abort() {}
+  // may be called from another thread; the demuxer stops reading once it's set
+  virtual void Abort() { m_aborted = true; }
+  bool Aborted() const { return m_aborted; }
   virtual int GetBlockSize() { return 0; }
   virtual bool CanSeek() { return true; } //! @todo drop this
   virtual bool CanPause() { return false; }
@@ -207,6 +210,8 @@ public:
   virtual bool IsStreaming() const;
 
   void SetRealtime(bool realtime) { m_realtime = realtime; }
+
+  bool AllowsRealtimeAudioPassthrough() const { return m_realtimeAudioPassthrough; }
 
   // interfaces
   virtual IDemux* GetIDemux() { return nullptr; }
@@ -253,6 +258,10 @@ public:
     CStreamDetails details;
   };
 
+  //! Only a longer playlist/title can be the main title. 5 minutes was chosen to exclude short menu
+  //! clips and trailers/warnings etc.
+  static constexpr std::chrono::minutes MIN_PLAYLIST_DURATION{5};
+
   /*!
   \brief Function shared with DVDInputStreamBluray (for Blurays) and DVDInputStreamNavigator (for DVDs) to save playlist/title details
   \param playedPlaylists vector of played playlists/titles to update
@@ -271,6 +280,7 @@ public:
   \param item fileitem to update
   \param time current playback time
   \param closed sets closed to indicate if the stream was closed (=true) (ie. playback stopped before end) or finished (=false)
+  \param minDuration the main title is a playlist/title longer than this
   \returns an UpdateState flag indicating if no main title was played (=NOT_PLAYED), the main title was played completely (=FINISHED) 
   \        or no update needs to be made (=NONE)
   */
@@ -279,7 +289,8 @@ public:
       std::vector<PlaylistInformation>& playedPlaylists,
       CFileItem& item,
       double time,
-      bool& closed);
+      bool& closed,
+      std::chrono::milliseconds minDuration = MIN_PLAYLIST_DURATION);
 
   virtual void UpdateStack(CFileItem& item) {}
 
@@ -292,4 +303,6 @@ protected:
   CFileItem m_item;
   bool m_contentLookup;
   bool m_realtime;
+  bool m_realtimeAudioPassthrough{false};
+  std::atomic_bool m_aborted{false};
 };

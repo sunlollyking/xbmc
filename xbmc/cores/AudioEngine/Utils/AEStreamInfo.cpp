@@ -238,12 +238,32 @@ void CAEStreamParser::GetPacket(uint8_t** buffer, unsigned int* bufferSize)
   m_coreSize = 0;
 }
 
+bool CAEStreamParser::AllowsAC3() const
+{
+  return m_expectedType == CAEStreamInfo::STREAM_TYPE_NULL ||
+         m_expectedType == CAEStreamInfo::STREAM_TYPE_AC3 ||
+         m_expectedType == CAEStreamInfo::STREAM_TYPE_EAC3;
+}
+
+bool CAEStreamParser::AllowsTrueHD() const
+{
+  return m_expectedType == CAEStreamInfo::STREAM_TYPE_NULL ||
+         m_expectedType == CAEStreamInfo::STREAM_TYPE_TRUEHD;
+}
+
+bool CAEStreamParser::AllowsDTS() const
+{
+  // Every type outside the AC3 and TrueHD families is a DTS variant.
+  return m_expectedType == CAEStreamInfo::STREAM_TYPE_NULL || (!AllowsAC3() && !AllowsTrueHD());
+}
+
 // SYNC FUNCTIONS
 
 // This function looks for sync words across the types in parallel, and only does an exhaustive
 // test if it finds a syncword. Once sync has been established, the relevant sync function sets
 // m_syncFunc to itself. This function will only be called again if total sync is lost, which
-// allows is to switch stream types on the fly much like a real receiver does.
+// allows it to switch stream types on the fly much like a real receiver does. With an expected
+// type set (see SetExpectedType), it only switches between types of that family.
 unsigned int CAEStreamParser::DetectType(uint8_t* data, unsigned int size)
 {
   unsigned int skipped = 0;
@@ -253,8 +273,8 @@ unsigned int CAEStreamParser::DetectType(uint8_t* data, unsigned int size)
   {
     // if it could be DTS
     unsigned int header = data[0] << 24 | data[1] << 16 | data[2] << 8 | data[3];
-    if (header == DTS_PREAMBLE_14LE || header == DTS_PREAMBLE_14BE || header == DTS_PREAMBLE_16LE ||
-        header == DTS_PREAMBLE_16BE)
+    if (AllowsDTS() && (header == DTS_PREAMBLE_14LE || header == DTS_PREAMBLE_14BE ||
+                        header == DTS_PREAMBLE_16LE || header == DTS_PREAMBLE_16BE))
     {
       unsigned int skip = SyncDTS(data, size);
       if (m_hasSync || m_needBytes)
@@ -264,7 +284,7 @@ unsigned int CAEStreamParser::DetectType(uint8_t* data, unsigned int size)
     }
 
     // if it could be AC3
-    if (data[0] == 0x0b && data[1] == 0x77)
+    if (AllowsAC3() && data[0] == 0x0b && data[1] == 0x77)
     {
       unsigned int skip = SyncAC3(data, size);
       if (m_hasSync || m_needBytes)
@@ -274,7 +294,7 @@ unsigned int CAEStreamParser::DetectType(uint8_t* data, unsigned int size)
     }
 
     // if it could be TrueHD
-    if (data[4] == 0xf8 && data[5] == 0x72 && data[6] == 0x6f && data[7] == 0xba)
+    if (AllowsTrueHD() && data[4] == 0xf8 && data[5] == 0x72 && data[6] == 0x6f && data[7] == 0xba)
     {
       unsigned int skip = SyncTrueHD(data, size);
       if (m_hasSync)
@@ -374,6 +394,7 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
     {
       // concatenate the main and dependent frames
       m_fsize += fsizeMain;
+      m_info.m_frameSize = m_fsize;
       return true;
     }
 
@@ -393,7 +414,7 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
     m_info.m_channels = AC3Channels[acmod] + lfeon;
     m_syncFunc = &CAEStreamParser::SyncAC3;
     m_info.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
-    m_info.m_frameSize += m_fsize;
+    m_info.m_frameSize = m_fsize;
     m_info.m_repeat = 1;
 
     CLog::Log(LOGINFO, "CAEStreamParser::TrySyncAC3 - AC3 stream detected ({} channels, {}Hz)",
@@ -452,6 +473,7 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
       {
         // concatenate the main and dependent frames
         m_fsize += fsizeMain;
+        m_info.m_frameSize = m_fsize;
         return true;
       }
     }
@@ -464,7 +486,10 @@ bool CAEStreamParser::TrySyncAC3(uint8_t* data,
     m_info.m_channels = AC3Channels[acmod] + lfeon;
     m_syncFunc = &CAEStreamParser::SyncAC3;
     m_info.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
-    m_info.m_frameSize += m_fsize;
+    if (wantEAC3dependent)
+      m_info.m_frameSize += m_fsize;
+    else
+      m_info.m_frameSize = m_fsize;
 
     CLog::Log(LOGINFO, "CAEStreamParser::TrySyncAC3 - E-AC3 stream detected ({} channels, {}Hz)",
               m_info.m_channels, m_info.m_sampleRate);
@@ -654,28 +679,21 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
       // set the type according to core or not
       if (m_coreOnly)
         dataType = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
-      else if (hd_sync == DTS_PREAMBLE_XLL)
+      // At its peak bit rate an MA stream lets XLL frames straddle substream frames, so the word
+      // after the header is then XLL payload, not a sync word. That payload is low-entropy and
+      // regularly contains 0x5a5a5a5a, the XCH sync. Taking it as an HRA stream switches the
+      // packer to a 2048 period whose burst the frame does not fit. One parser serves one stream
+      // (Reset() only flushes), so once the stream is known to be MA - from the codec, which has
+      // it from the demuxer's profile, or from an XLL sync seen here - it stays MA.
+      else if (hd_sync == DTS_PREAMBLE_XLL || m_dtsHDMA)
       {
         dataType = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
-        m_skipCount = 0;
+        m_dtsHDMA = true;
       }
       else if (hd_sync == DTS_PREAMBLE_XCH || hd_sync == DTS_PREAMBLE_XXCH ||
                hd_sync == DTS_PREAMBLE_X96K || hd_sync == DTS_PREAMBLE_XBR ||
                hd_sync == DTS_PREAMBLE_LBR)
-      {
-        // DTS-HD is only confirmed if no other preceding format detected or format is
-        // already DTS-HD or it's the third DTS-HD syncword, with no DTS-HD MA in between.
-        if (m_info.m_type == CAEStreamInfo::STREAM_TYPE_NULL ||
-            m_info.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD || m_skipCount > 1)
-        {
-          dataType = CAEStreamInfo::STREAM_TYPE_DTSHD;
-        }
-        else
-        {
-          m_skipCount++;
-          dataType = m_info.m_type;
-        }
-      }
+        dataType = CAEStreamInfo::STREAM_TYPE_DTSHD;
       else if (m_info.m_type != CAEStreamInfo::STREAM_TYPE_NULL)
         dataType = m_info.m_type;
       else
@@ -786,9 +804,8 @@ unsigned int CAEStreamParser::SyncTrueHD(uint8_t* data, unsigned int size)
   // if MLP
   for (; left; ++skip, ++data, --left)
   {
-    // if we dont have sync and there is less the 8 bytes, then break out
-    if (!m_hasSync && left < 8)
-      return size;
+    if (left < 8)
+      return m_hasSync ? skip : size;
 
     // if its a major audio unit
     uint16_t length = ((data[0] & 0x0F) << 8 | data[1]) << 1;
@@ -850,21 +867,24 @@ unsigned int CAEStreamParser::SyncTrueHD(uint8_t* data, unsigned int size)
       if (!m_hasSync)
         continue;
 
-      // if there is not enough data left to verify the packet, just return the skip amount
-      if (left < (unsigned int)m_substreams * 4)
-        return skip;
-
       // verify the parity
-      int p = 0;
+      unsigned int offset = 0;
       uint8_t check = 0;
       for (int i = -1; i < m_substreams; ++i)
       {
-        check ^= data[p++];
-        check ^= data[p++];
-        if (i == -1 || data[p - 2] & 0x80)
+        // if there is not enough data left to verify the packet, just return the skip amount
+        if (offset + 2 > left)
+          return skip;
+
+        check ^= data[offset++];
+        check ^= data[offset++];
+        if (i == -1 || data[offset - 2] & 0x80)
         {
-          check ^= data[p++];
-          check ^= data[p++];
+          if (offset + 2 > left)
+            return skip;
+
+          check ^= data[offset++];
+          check ^= data[offset++];
         }
       }
 

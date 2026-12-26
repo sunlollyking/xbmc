@@ -157,6 +157,14 @@ void CRPBaseRenderer::RenderFrame(bool clear, uint8_t alpha)
   m_renderBuffer->SetRendered(true);
 }
 
+void CRPBaseRenderer::UpdateRenderArea()
+{
+  m_bezelShown = false;
+
+  if (m_bConfigured && m_renderBuffer != nullptr)
+    ManageRenderArea(*m_renderBuffer);
+}
+
 void CRPBaseRenderer::Flush()
 {
   SetBuffer(nullptr);
@@ -226,7 +234,7 @@ void CRPBaseRenderer::ManageRenderArea(const IRenderBuffer& renderBuffer)
 
   // A bezel's window stands in for the screen, so the stretch mode fits the
   // game to the window the way it would otherwise fit it to the screen
-  if (!m_bezelWindow.IsEmpty() && CRenderBezel::IsShownInStretchMode(stretchMode))
+  if (!m_bezelWindow.IsEmpty())
   {
     float bezelPixelRatio = framePixelRatio;
     float bezelZoomAmount = 1.0f;
@@ -238,7 +246,7 @@ void CRPBaseRenderer::ManageRenderArea(const IRenderBuffer& renderBuffer)
     CRenderUtils::CalcNormalRenderRect(m_bezelWindow, sourceFrameRatio * bezelPixelRatio,
                                        bezelZoomAmount, bezelDestRect);
 
-    if (CRenderBezel::FramesGame(m_bezelWindow, bezelDestRect, destRect))
+    if (CRenderBezel::FramesGame(m_bezelWindow, bezelDestRect))
     {
       viewRect = m_bezelWindow;
       pixelRatio = bezelPixelRatio;

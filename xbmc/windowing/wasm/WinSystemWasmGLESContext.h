@@ -56,6 +56,10 @@ public:
   std::unique_ptr<CVideoSync> GetVideoSync(CVideoReferenceClock* clock) override;
 
   std::string GetClipboardText() override;
+  bool UseNativeKeyboard() override;
+
+  bool IsHDRDisplay() override { return m_hdrDisplay; }
+  CHDRCapabilities GetDisplayHDRCapabilities() const override;
 
 protected:
   std::unique_ptr<KODI::WINDOWING::IOSScreenSaver> GetOSScreenSaverImpl() override;
@@ -63,8 +67,14 @@ protected:
   void PresentRenderImpl(bool rendered) override;
 
 private:
+  CWinEventsWasm& WinEvents() { return static_cast<CWinEventsWasm&>(*m_winEvents); }
+  //! \brief Sizes the canvas' drawing buffer and scales pointer positions to match.
+  void SetCanvasSize(int width, int height);
+
   EMSCRIPTEN_WEBGL_CONTEXT_HANDLE m_webglContext{0};
   uint32_t m_lastVsyncSeen{0};
   bool m_framePending{false};
   bool m_firstFramePresented{false};
+  bool m_hdrDisplay{false};
+  bool m_dolbyVision{false};
 };

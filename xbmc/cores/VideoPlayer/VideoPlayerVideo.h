@@ -14,12 +14,14 @@
 #include "DVDOverlayContainer.h"
 #include "DVDStreamInfo.h"
 #include "IVideoPlayer.h"
+#include "LiveGeometryMonitor.h"
 #include "PTSTracker.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "threads/Thread.h"
 #include "utils/BitstreamStats.h"
 
 #include <atomic>
+#include <list>
 
 #define DROP_DROPPED 1
 #define DROP_VERYLATE 2
@@ -73,6 +75,7 @@ public:
   std::string GetPlayerInfo() override;
   int GetVideoBitrate() override;
   void SetSpeed(int iSpeed) override;
+  std::string GetContentGeometryInfo() override { return m_liveGeometry.GetDebugInfo(); }
 
   // classes
   CDVDOverlayContainer* m_pOverlayContainer;
@@ -98,7 +101,7 @@ protected:
                                 std::chrono::milliseconds timeout,
                                 int& priority);
 
-  EOutputState OutputPicture(const VideoPicture* src);
+  EOutputState OutputPicture(VideoPicture* src);
   void ProcessOverlays(const VideoPicture* pSource, double pts);
   void OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVideoCodec> codec);
 
@@ -151,6 +154,7 @@ protected:
   CDroppingStats m_droppingStats;
   CRenderManager& m_renderManager;
   VideoPicture m_picture;
+  CLiveGeometryMonitor m_liveGeometry;
 
   EOutputState m_outputSate{OUTPUT_NORMAL};
 };

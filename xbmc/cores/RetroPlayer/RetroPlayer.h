@@ -48,12 +48,6 @@ public:
 
   // implementation of IPlayer
   bool OpenFile(const CFileItem& file, const CPlayerOptions& options) override;
-  /*!
-   * \brief Get the bezel to frame a game with: its own art, or else the art the
-   *        game library has for it
-   */
-  static std::string GetBezelForGame(const CFileItem& item);
-
   bool CloseFile(bool reopen = false) override;
   bool IsPlaying() const override;
   bool CanPause() const override;

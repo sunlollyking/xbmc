@@ -19,6 +19,7 @@
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "VideoDatabase.h"
+#include "VideoDatabaseDDL.h"
 #include "dbwrappers/dataset.h"
 #include "filesystem/MultiPathDirectory.h"
 #include "language/i18n/TableLanguageCodes.h"
@@ -236,6 +237,27 @@ void RepairVideoAssetTypesV154(CDatabase& db, Dataset& ds, Dataset& ds2, int iVe
                           "AND id NOT IN (SELECT idType FROM videoversion WHERE itemType = %i)",
                           VideoAssetType_VERSION, VideoAssetTypeOwner_USER, VideoAssetType_EXTRA,
                           VideoAssetType_VERSION, VideoAssetType_EXTRA));
+  }
+}
+
+// A code with an ISO 639-1 equivalent becomes it, as BCP 47 prefers it. Any other is already the
+// tag, or came from <languagecodes> or a language add-on and stays as it is, as in step 141.
+void StoreStreamLanguagesAsTagsV157(CDatabase& db, Dataset& ds, Dataset& ds2)
+{
+  for (const char* column : {"strVideoLanguage", "strAudioLanguage", "strSubtitleLanguage"})
+  {
+    ds.query(db.PrepareSQL("SELECT DISTINCT %s FROM streamdetails WHERE %s <> ''", column, column));
+    while (!ds.eof())
+    {
+      const std::string code{ds.fv(0).get_asString()};
+      if (const auto alpha2 = KODI::LANGUAGE::I18N::Alpha2OfAlpha3B(code))
+      {
+        ds2.exec(db.PrepareSQL("UPDATE streamdetails SET %s = '%s' WHERE %s = '%s'", column,
+                               std::string{*alpha2}.c_str(), column, code.c_str()));
+      }
+      ds.next();
+    }
+    ds.close();
   }
 }
 } // namespace KODI::DATABASE::MIGRATION
@@ -1211,11 +1233,9 @@ void CVideoDatabase::UpdateTables(int iVersion)
         // ISO 639-2/B that do not have an ISO 639-1 equivalent are left alone, as they are either
         // identical to the desired ISO 639-2/T code or unrecognized values that must have come
         // from AS.xml or a language addon. There is no easy way to tell which situation applies.
-        const auto it = std::ranges::lower_bound(LanguageCodesByIso639_2b, iso6392Lower, {},
-                                                 &ISO639::iso639_2b);
-        if (it != LanguageCodesByIso639_2b.end() && it->iso639_2b == iso6392Lower)
+        if (const auto alpha2 = KODI::LANGUAGE::I18N::Alpha2OfAlpha3B(iso6392Lower))
         {
-          const auto to = std::string{it->iso639_1};
+          const auto to = std::string{*alpha2};
           m_pDS->exec(PrepareSQL("UPDATE movie SET originalLanguage='" + to +
                                  "' WHERE originalLanguage='" + from + "'"));
           m_pDS->exec(PrepareSQL("UPDATE tvshow SET originalLanguage='" + to +
@@ -1559,9 +1579,45 @@ void CVideoDatabase::UpdateTables(int iVersion)
 
     KODI::DATABASE::MIGRATION::RepairVideoAssetTypesV154(*this, *m_pDS, *m_pDS2, iVersion);
   }
+
+  if (iVersion < 155)
+  {
+    KODI::DATABASE::CVideoDatabaseDDL::CreateContentGeometryTable(*this);
+
+    m_pDS->exec("ALTER TABLE settings ADD COLUMN DeclaredAspect float");
+    m_pDS->exec("ALTER TABLE settings ADD COLUMN DeclaredOn text");
+    m_pDS->exec("ALTER TABLE settings ADD COLUMN DetectedWhenDeclared float");
+  }
+
+  if (iVersion < 157)
+  {
+    m_pDS->exec("ALTER TABLE settings RENAME TO settingsold");
+    m_pDS->exec(
+        "CREATE TABLE settings ( idFile integer, Deinterlace bool,"
+        "ViewMode integer, PixelRatio float, VerticalShift float, AudioStream "
+        "integer, SubtitleStream integer,"
+        "SubtitleDelay float, SubtitlesOn bool, Brightness float, Contrast float, Gamma float,"
+        "VolumeAmplification float, AudioDelay float, ResumeTime integer,"
+        "Sharpness float, NoiseReduction float, NonLinStretch bool, PostProcess bool,"
+        "ScalingMethod integer, DeinterlaceMode integer, StereoMode integer, StereoInvert bool, "
+        "VideoStream integer,"
+        "TonemapMethod integer, TonemapParam float, Orientation integer, CenterMixLevel integer, "
+        "Hue float, Saturation float,"
+        "DeclaredAspect float, DeclaredOn text, DetectedWhenDeclared float)");
+    m_pDS->exec("INSERT INTO settings SELECT idFile, Deinterlace, ViewMode, PixelRatio, "
+                "VerticalShift, AudioStream, SubtitleStream, SubtitleDelay, SubtitlesOn, "
+                "Brightness, Contrast, Gamma, VolumeAmplification, AudioDelay, ResumeTime, "
+                "Sharpness, NoiseReduction, NonLinStretch, PostProcess, ScalingMethod, "
+                "DeinterlaceMode, StereoMode, StereoInvert, VideoStream, TonemapMethod, "
+                "TonemapParam, Orientation, CenterMixLevel, Hue, Saturation, DeclaredAspect, "
+                "DeclaredOn, DetectedWhenDeclared FROM settingsold");
+    m_pDS->exec("DROP TABLE settingsold");
+
+    KODI::DATABASE::MIGRATION::StoreStreamLanguagesAsTagsV157(*this, *m_pDS, *m_pDS2);
+  }
 }
 
 int CVideoDatabase::GetSchemaVersion() const
 {
-  return 154;
+  return 158;
 }

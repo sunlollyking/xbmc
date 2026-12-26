@@ -39,7 +39,6 @@
 #include "utils/EndianSwap.h"
 #include "utils/StringUtils.h"
 #include "utils/SystemInfo.h"
-#include "utils/Variant.h"
 #include "utils/log.h"
 
 #include <cstring>
@@ -47,6 +46,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <variant>
 
 #if !defined(TARGET_WINDOWS)
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -160,8 +160,7 @@ void CAirTunesServer::RefreshCoverArt(const char *outputFilename/* = NULL*/)
   if (!pipeName.empty())
   {
     // UpdateInfo overwrites the mime type, and an empty url clears the previous thumbnail.
-    CFileItem* item = new CFileItem();
-    item->SetPath(pipeName);
+    CFileItem* item = new CFileItem(pipeName, "");
     item->SetMimeType("audio/x-xbmc-pcm");
     item->SetArt(KODI::ART::TYPE::THUMB, CFile::Exists(coverArtFile) ? coverArtFile : "");
 
@@ -186,35 +185,32 @@ void CAirTunesServer::SetMetadataFromBuffer(const char *buffer, unsigned int siz
   RefreshMetadata();
 }
 
-void CAirTunesServer::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                               const std::string& sender,
-                               const std::string& message,
-                               const CVariant& data)
+void CAirTunesServer::OnPlayerEvent(const ANNOUNCEMENT::PlayerEvent& event)
 {
-  if (sender == ANNOUNCEMENT::CAnnouncementManager::ANNOUNCEMENT_SENDER)
+  namespace PLAYER = ANNOUNCEMENT::EVENT::PLAYER;
+  if ((std::holds_alternative<PLAYER::Play>(event) ||
+       std::holds_alternative<PLAYER::Resume>(event)) &&
+      m_streamStarted)
   {
-    if ((message == "OnPlay" || message == "OnResume") && m_streamStarted)
-    {
-      RefreshMetadata();
-      RefreshCoverArt();
-      std::unique_lock lock(m_dacpLock);
-      if (m_pDACP)
-        m_pDACP->Play();
-    }
+    RefreshMetadata();
+    RefreshCoverArt();
+    std::unique_lock lock(m_dacpLock);
+    if (m_pDACP)
+      m_pDACP->Play();
+  }
 
-    if (message == "OnStop" && m_streamStarted)
-    {
-      std::unique_lock lock(m_dacpLock);
-      if (m_pDACP)
-        m_pDACP->Stop();
-    }
+  if (std::holds_alternative<PLAYER::Stop>(event) && m_streamStarted)
+  {
+    std::unique_lock lock(m_dacpLock);
+    if (m_pDACP)
+      m_pDACP->Stop();
+  }
 
-    if (message == "OnPause" && m_streamStarted)
-    {
-      std::unique_lock lock(m_dacpLock);
-      if (m_pDACP)
-        m_pDACP->Pause();
-    }
+  if (std::holds_alternative<PLAYER::Pause>(event) && m_streamStarted)
+  {
+    std::unique_lock lock(m_dacpLock);
+    if (m_pDACP)
+      m_pDACP->Pause();
   }
 }
 
@@ -404,8 +400,7 @@ void* CAirTunesServer::AudioOutputFunctions::audio_init(void *cls, int bits, int
 
   CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_STOP);
 
-  CFileItem *item = new CFileItem();
-  item->SetPath(pipe->GetName());
+  CFileItem* item = new CFileItem(pipe->GetName(), "");
   item->SetMimeType("audio/x-xbmc-pcm");
   m_streamStarted = true;
   m_sampleRate = samplerate;
@@ -555,7 +550,7 @@ void  CAirTunesServer::AudioOutputFunctions::audio_destroy(void *cls, void *sess
   if (!CAirPlayServer::IsPlaying())
 #endif
   {
-    CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_STOP);
+    CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_STOP, -1, 1);
     CLog::Log(LOGDEBUG, "AIRTUNES: AirPlay not running - stopping player");
   }
 
@@ -564,7 +559,12 @@ void  CAirTunesServer::AudioOutputFunctions::audio_destroy(void *cls, void *sess
   // no need to browse for dacp services while we don't receive
   // any airtunes streams...
   CZeroconfBrowser::GetInstance()->RemoveServiceType(ZEROCONF_DACP_SERVICE);
+#if defined(HAS_ZEROCONF) && defined(HAS_FILESYSTEM_SMB) && !defined(TARGET_WINDOWS)
+  // ...but keep the browser running: it also finds the SMB servers of smb://
+  // (CNetworkServices::Start)
+#else
   CZeroconfBrowser::GetInstance()->Stop();
+#endif
   CAirTunesServer::EnableActionProcessing(false);
 }
 

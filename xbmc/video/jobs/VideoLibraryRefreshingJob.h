@@ -42,14 +42,20 @@ public:
   const char *GetType() const override { return "VideoLibraryRefreshingJob"; }
   bool Equals(const CJob* job) const override;
 
+  //! Whether the refresh failed after the item was taken out of the library to be added again
+  bool RemovedItem() const { return m_removedItem; }
+
 protected:
   // implementation of CVideoLibraryJob
   bool Work(CVideoDatabase &db) override;
 
 private:
   std::shared_ptr<CFileItem> m_item;
+  //! The item looked up and scanned, which receives the results in m_item
+  std::shared_ptr<CFileItem> m_scanItem;
   bool m_forceRefresh;
   bool m_refreshAll;
   bool m_ignoreNfo;
   std::string m_searchTitle;
+  bool m_removedItem{false};
 };

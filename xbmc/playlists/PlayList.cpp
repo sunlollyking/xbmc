@@ -44,15 +44,15 @@ CPlayList::CPlayList(Id id /* = PLAYLIST::TYPE_NONE */) : m_id(id)
   m_bWasPlayed = false;
 }
 
+// Temporary: maps the v14 playlist id to the events' playlist, until the playlist rewrite
+// announces its own changes.
 void CPlayList::AnnounceRemove(int pos)
 {
   if (m_id == Id::TYPE_NONE)
     return;
 
-  CVariant data;
-  data["playlistid"] = static_cast<int>(m_id);
-  data["position"] = pos;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Playlist, "OnRemove", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlaylistEvent{ANNOUNCEMENT::EVENT::PLAYLIST::Remove{TypeFromId(m_id), pos}});
 }
 
 void CPlayList::AnnounceClear()
@@ -60,9 +60,8 @@ void CPlayList::AnnounceClear()
   if (m_id == Id::TYPE_NONE)
     return;
 
-  CVariant data;
-  data["playlistid"] = static_cast<int>(m_id);
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Playlist, "OnClear", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlaylistEvent{ANNOUNCEMENT::EVENT::PLAYLIST::Clear{TypeFromId(m_id)}});
 }
 
 void CPlayList::AnnounceAdd(const std::shared_ptr<CFileItem>& item, int pos)
@@ -70,10 +69,8 @@ void CPlayList::AnnounceAdd(const std::shared_ptr<CFileItem>& item, int pos)
   if (m_id == Id::TYPE_NONE)
     return;
 
-  CVariant data;
-  data["playlistid"] = static_cast<int>(m_id);
-  data["position"] = pos;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Playlist, "OnAdd", item, data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlaylistEvent{ANNOUNCEMENT::EVENT::PLAYLIST::Add{TypeFromId(m_id), pos, item}});
 }
 
 void CPlayList::Add(const std::shared_ptr<CFileItem>& item, int iPosition, int iOrder)
@@ -482,18 +479,18 @@ bool CPlayList::Expand(int position)
     }
   }
 
-  // @todo
-  // never change original path (id) of a file item
-  for (int i = 0;i<playlist->size();i++)
+  // an entry stands for the playlist file it was expanded from
+  for (auto& entry : playlist->m_vecItems)
   {
-    (*playlist)[i]->SetDynPath((*playlist)[i]->GetPath());
-    (*playlist)[i]->SetPath(item->GetDynPath());
+    const std::string entryPath{entry->GetPath()};
+    entry = std::make_shared<CFileItem>(*entry, path);
+    entry->SetDynPath(entryPath);
     // Only propagate parent's start offset if the loaded item doesn't already
     // have its own (e.g. a CUE sheet offset loaded from the playlist file).
-    if (!(*playlist)[i]->HasProperty(ITEM::PROPERTY::ITEM_START))
-      (*playlist)[i]->SetStartOffset(item->GetStartOffset());
-    if (!(*playlist)[i]->HasProperty("BasePath"))
-      (*playlist)[i]->SetProperty("BasePath", playlist->m_strBasePath);
+    if (!entry->HasProperty(ITEM::PROPERTY::ITEM_START))
+      entry->SetStartOffset(item->GetStartOffset());
+    if (!entry->HasProperty("BasePath"))
+      entry->SetProperty("BasePath", playlist->m_strBasePath);
   }
 
   if (playlist->size() <= 0)
@@ -513,9 +510,8 @@ void CPlayList::UpdateItem(const CFileItem *item)
     const CFileItemPtr& playlistItem = *it;
     if (playlistItem->IsSamePath(item))
     {
-      std::string temp = playlistItem->GetPath(); // save path, it may have been altered
-      *playlistItem = *item;
-      playlistItem->SetPath(temp);
+      // keep the path, Expand() may have given the entry another one than the item has
+      *playlistItem = CFileItem(*item, playlistItem->GetPath());
       break;
     }
   }

@@ -9,7 +9,6 @@
 #include "guilib/guiinfo/GamesGUIInfo.h"
 
 #include "FileItem.h"
-#include "XBDateTime.h"
 #include "GUIInfoManager.h"
 #include "ServiceBroker.h"
 #include "Util.h"
@@ -30,11 +29,7 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
-#include "media/MediaType.h"
-#include "settings/AdvancedSettings.h"
 #include "settings/MediaSettings.h"
-#include "settings/Settings.h"
-#include "settings/SettingsComponent.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
@@ -472,6 +467,12 @@ bool CGamesGUIInfo::GetBool(bool& value,
     {
       const GameClientPtr gameClient = CGameUtils::GetPlayingGameClient();
       value = gameClient && gameClient->Cheats().SupportsCheats();
+      return true;
+    }
+    case RETROPLAYER_SUPPORTS_SAVESTATES:
+    {
+      const GameClientPtr gameClient = CGameUtils::GetPlayingGameClient();
+      value = gameClient && gameClient->SupportsSavestates();
       return true;
     }
     case RETROPLAYER_HAS_CHEATS:

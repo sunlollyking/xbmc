@@ -11,8 +11,10 @@
 #include "DVDDemux.h"
 #include "threads/CriticalSection.h"
 #include "threads/SystemClock.h"
+
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 extern "C" {
@@ -97,6 +99,8 @@ public:
   DemuxPacket* ReadInternal(bool keep);
 
   bool SeekTime(double time, bool backwards = false, double* startpts = NULL) override;
+  bool CanSeek() override;
+  std::optional<double> GetSeekPosition() const override { return m_seekPosition; }
   bool SeekByte(int64_t pos);
   int GetStreamLength() override;
   CDemuxStream* GetStream(int iStreamId) const override;
@@ -113,6 +117,7 @@ public:
   std::string GetStreamCodecName(int iStreamId) override;
 
   bool IsStreaming() const override;
+  bool ReportsKeyFrames() const override { return true; }
 
   bool Aborted();
 
@@ -160,6 +165,7 @@ protected:
   AVIOContext* m_ioContext;
 
   double   m_currentPts; // used for stream length estimation
+  std::optional<double> m_seekPosition;
   bool     m_bMatroska;
   bool     m_bAVI;
   bool     m_bSup;

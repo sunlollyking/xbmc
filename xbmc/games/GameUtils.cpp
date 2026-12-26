@@ -61,28 +61,6 @@ using namespace GAME;
 
 namespace
 {
-namespace
-{
-/*!
- * \brief Whether a disk is the one a game starts from, going by its name
- *
- * Sets name the boot disk "Disk A", "Disk 1" or "System disk", or give it no
- * tag at all beside its "User disk" and "Data disk", which sort before it.
- */
-bool IsStartDisk(const std::string& path)
-{
-  std::string name = URIUtils::GetFileName(path);
-  URIUtils::RemoveExtension(name);
-  StringUtils::ToLower(name);
-
-  const size_t open = name.rfind('(');
-  if (open == std::string::npos || name.back() != ')')
-    return true;
-
-  const std::string tag = name.substr(open + 1, name.size() - open - 2);
-  return tag == "disk a" || tag == "disk 1" || StringUtils::StartsWith(tag, "disk a -") ||
-         tag == "system disk" || tag == "program disk" || tag == "boot disk" || tag == "game disk";
-}
 constexpr auto GAMES_FOLDER = "special://profile/games";
 constexpr size_t MAX_NAME_BYTES = 200;
 // The file name and the two folders above it
@@ -299,7 +277,6 @@ bool CGameUtils::ChooseAndSetDefaultGameClient(const CFileItem& item)
   {
     CFileItemPtr noneItem = std::make_shared<CFileItem>(
         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(231)); // "None"
-    noneItem->SetPath("");
     items.Add(std::move(noneItem));
   }
 
@@ -519,6 +496,14 @@ std::set<std::string> CGameUtils::GetGameExtensions()
   extensions.erase("/");
 
   return extensions;
+}
+
+std::string CGameUtils::GetBezel(const CFileItem& item)
+{
+  std::string bezel = item.GetArt("bezel");
+  if (bezel.empty())
+    bezel = item.FindLocalArt("bezel.png", true);
+  return bezel;
 }
 
 std::string CGameUtils::GetGameFolder(const std::string& gamePath)

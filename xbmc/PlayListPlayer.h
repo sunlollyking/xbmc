@@ -20,7 +20,10 @@ class CAction;
 class CFileItem; typedef std::shared_ptr<CFileItem> CFileItemPtr;
 class CFileItemList;
 
-class CVariant;
+namespace ANNOUNCEMENT::EVENT::PLAYLIST
+{
+struct PropertiesChanged;
+}
 
 namespace KODI::PLAYLIST
 {
@@ -167,6 +170,11 @@ public:
 
   bool IsSingleItemNonRepeatPlaylist() const;
 
+  /*! \brief Forget that the current item has started, as another one now takes its place.
+   The stop of the current item then doesn't end the playlist.
+   */
+  void ResetPlaybackStarted() { m_bPlaybackStarted = false; }
+
   bool OnAction(const CAction &action);
 
 protected:
@@ -185,8 +193,7 @@ protected:
   void ReShuffle(Id playlistId, int iPosition);
 
   void AnnouncePropertyChanged(Id playlistId,
-                               const std::string& strProperty,
-                               const CVariant& value);
+                               const ANNOUNCEMENT::EVENT::PLAYLIST::PropertiesChanged& changed);
 
   bool m_bPlayedFirstFile;
   bool m_bPlaybackStarted;
