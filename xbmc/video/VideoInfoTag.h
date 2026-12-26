@@ -17,17 +17,39 @@
 #include "utils/ScraperUrl.h"
 #include "utils/StreamDetails.h"
 #include "video/Bookmark.h"
+#include "video/geometry/ContentGeometryRecord.h"
+#include "video/geometry/EffectiveGeometry.h"
 
 #include <string>
 #include <string_view>
 #include <vector>
 
 class CArchive;
-class TiXmlNode;
 class TiXmlElement;
 class CVariant;
 
+namespace tinyxml2
+{
+class XMLElement;
+class XMLNode;
+} // namespace tinyxml2
+
 enum class VideoAssetType;
+
+namespace KODI::VIDEO::UNIQUE_ID
+{
+//! \brief The type of a unique id whose source is not known, as a legacy NFO's bare <id> gives.
+inline constexpr char UNKNOWN[] = "unknown";
+} // namespace KODI::VIDEO::UNIQUE_ID
+
+//! \brief The root element of each kind of video NFO.
+namespace KODI::VIDEO::NFO_ROOT
+{
+inline constexpr char EPISODE[] = "episodedetails";
+inline constexpr char MOVIE[] = "movie";
+inline constexpr char MUSIC_VIDEO[] = "musicvideo";
+inline constexpr char TV_SHOW[] = "tvshow";
+} // namespace KODI::VIDEO::NFO_ROOT
 
 struct SActorInfo
 {
@@ -75,10 +97,10 @@ public:
    \sa ParseNative
    */
   bool Load(const TiXmlElement *element, bool append = false, bool prioritise = false);
-  bool Save(TiXmlNode* node,
+  bool Save(tinyxml2::XMLNode* node,
             const std::string& tag,
             bool savePathInfo = true,
-            const TiXmlElement* additionalNode = nullptr);
+            const tinyxml2::XMLElement* additionalNode = nullptr);
   void Merge(CVideoInfoTag& other);
   void Archive(CArchive& ar) override;
   void Serialize(CVariant& value) const override;
@@ -100,6 +122,8 @@ public:
   const std::map<std::string, std::string, std::less<>>& GetUniqueIDs() const;
   const std::string& GetDefaultUniqueID() const;
   bool HasUniqueID() const;
+  //! An episode bookmark can start at zero and need not have a known total duration.
+  bool HasEpisodeBookmark() const;
   bool HasConflictingUniqueID(const CVideoInfoTag& other) const;
   virtual bool HasYear() const;
   virtual int GetYear() const;
@@ -113,6 +137,14 @@ public:
   KODI::MEDIA::TYPE GetMediaType() const;
   void SetMediaType(KODI::MEDIA::TYPE type);
   bool HasNFOStreamDetails() const;
+
+  //! \brief Whether a measured content rectangle is attached. Independent of HasStreamDetails():
+  //! the measurement lives in its own table and survives its refreshes.
+  bool HasContentGeometry() const;
+
+  //! \brief The content rectangle in force for this item, resolved as the player resolves it.
+  //! A default geometry when nothing was measured.
+  KODI::VIDEO::GEOMETRY::EffectiveGeometry ResolveContentGeometry() const;
   bool IsEmpty() const;
 
   const std::string& GetPath() const
@@ -176,21 +208,12 @@ public:
   void SetFileNameAndPath(std::string fileNameAndPath);
   void SetOriginalTitle(std::string originalTitle);
 
-  enum class LanguageTagSource
-  {
-    SOURCE_INTERNAL,
-    SOURCE_EXTERNAL,
-  };
-
   /*!
-   * \brief Set the original audio language, with optional conversion.
-   * \param[in] language The original language.
-   * \param[in] type The language tag type.
-   *            For 'type' TYPE_ANY, the function will attempt to guess the encoding of 'language'
-   *            and recognizes ISO 639-1, ISO 639-2, BCP47 tags, and English names
-   * \return success of the conversion
+   * \brief Set the language the work was made in.
+   * \param[in] language The language in any notation CLanguageTag reads; empty clears it.
+   * \return false, leaving the language as it was, where the text names no language.
    */
-  bool SetOriginalLanguage(std::string language, LanguageTagSource source);
+  bool SetOriginalLanguage(const std::string& language);
   void SetEpisodeGuide(std::string episodeGuide);
   void SetStatus(std::string status);
   void SetProductionCode(std::string productionCode);
@@ -274,7 +297,7 @@ public:
      * @brief Store all data to XML.
      * @param movie The XML element to write the data to.
      */
-    void Save(TiXmlNode* movie) const;
+    void Save(tinyxml2::XMLNode* movie) const;
 
     /*!
      * @brief Restore all data from XML.
@@ -388,7 +411,7 @@ public:
    */
   virtual bool SetResumePoint(double timeInSeconds, double totalTimeInSeconds, const std::string &playerState);
 
-  const std::string& GetOriginalLanguage() const { return m_originalLanguage; }
+  const KODI::LANGUAGE::CLanguageTag& GetOriginalLanguage() const { return m_originalLanguage; }
 
   std::string m_basePath; // the base path of the video, for folder-based lookups
   int m_parentPathID;      // the parent path id where the base path of the video lies
@@ -437,12 +460,17 @@ public:
   RatingMap m_ratings;
   int m_iIdRating;
   int m_iUserRating;
+  // A negative position denotes an absent episode bookmark; zero is a valid start.
   CBookmark m_EpBookmark;
   int m_iBookmarkId;
   int m_iIdShow;
   int m_iIdSeason;
   CFanart m_fanart;
   CStreamDetails m_streamDetails;
+
+  //! \brief The measured picture rectangle, when one is known. Round-trips through NFO export
+  //! and import.
+  KODI::VIDEO::GEOMETRY::SharedContentGeometry m_contentGeometry;
   CDateTime m_dateAdded;
   std::string m_type; //!< the table m_iDbId is in: a media type, or a node such as genre
   int m_relevance; // Used for actors' number of appearances
@@ -458,7 +486,7 @@ protected:
    * \param[in] node the XML node to append to
    * \return true for success, false otherwise.
    */
-  bool SaveTvShowSeasons(TiXmlNode* node) const;
+  bool SaveTvShowSeasons(tinyxml2::XMLNode* node) const;
 
 private:
   /* \brief Parse our native XML format for video info.
@@ -475,7 +503,7 @@ private:
   std::map<std::string, std::string, std::less<>> m_uniqueIDs;
   std::string Trim(std::string&& value) const;
   std::vector<std::string> Trim(std::vector<std::string>&& items) const;
-  std::string m_originalLanguage;
+  KODI::LANGUAGE::CLanguageTag m_originalLanguage;
 
   int m_playCount;
   CBookmark m_resumePoint;

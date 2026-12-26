@@ -16,6 +16,8 @@
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 
+#include <atomic>
+#include <deque>
 #include <list>
 #include <memory>
 #include <queue>
@@ -85,6 +87,7 @@ public:
     MUTE,
     VOLUME,
     PAUSESTREAM,
+    HOLDSTREAM,
     RESUMESTREAM,
     FLUSHSTREAM,
     STREAMRGAIN,
@@ -188,8 +191,15 @@ class CEngineStats
 public:
   void Reset(unsigned int sampleRate, bool pcm);
   void UpdateSinkDelay(const AEDelayStatus& status, int samples);
-  void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
+  void AddSamples(int samples, const std::list<CActiveAEStream*>& streams, double mediaSpeed = 1.0);
   void GetDelay(AEDelayStatus& status);
+  /*!
+   * \brief Speed of the samples between the engine and the sink's output.
+   *
+   * \return media time covered per output time by the samples that are buffered or queued in the
+   *         sink, weighted by their duration
+   */
+  double GetQueuedMediaSpeed();
   void AddStream(unsigned int streamid);
   void RemoveStream(unsigned int streamid);
   void UpdateStream(CActiveAEStream *stream);
@@ -206,6 +216,12 @@ public:
   void SetSinkCacheTotal(float time) { m_sinkCacheTotal = time; }
   void SetSinkLatency(float time) { m_sinkLatency = time; }
   void SetSinkNeedIec(bool needIEC) { m_sinkNeedIecPack = needIEC; }
+  // The sink ran out of sound or was flushed, until the engine sends sound again
+  void SetSinkStarved(bool starved) { m_sinkStarved = starved; }
+  bool IsSinkStarved() const { return m_sinkStarved; }
+  // The sink fell back to the null sink when reopening on its own
+  void SetSinkFallback(bool fallback) { m_sinkFallback = fallback; }
+  bool IsSinkFallback() const { return m_sinkFallback; }
   bool IsSuspended();
   AEAudioFormat GetCurrentSinkFormat();
 protected:
@@ -218,6 +234,8 @@ protected:
   AEAudioFormat m_sinkFormat;
   bool m_pcmOutput;
   bool m_sinkNeedIecPack{false};
+  std::atomic<bool> m_sinkStarved{false};
+  std::atomic<bool> m_sinkFallback{false};
   CCriticalSection m_lock;
   struct StreamStats
   {
@@ -229,6 +247,16 @@ protected:
     CAESyncInfo::AESyncState m_syncState;
   };
   std::vector<StreamStats> m_streamStats;
+  // Output time in seconds of samples or, when not outputting PCM, packets
+  double OutputTime(int samples) const;
+  struct QueuedOutput
+  {
+    double m_duration;
+    double m_mediaSpeed;
+  };
+  // Output added, oldest first, until it has left the sink
+  std::deque<QueuedOutput> m_queuedOutput;
+  double m_queuedDuration{0.0};
 };
 
 class CActiveAE : public IAE, public IDispResource, private CThread
@@ -300,6 +328,7 @@ protected:
   float GetMaxDelay() { return m_stats.GetMaxDelay(); }
   void FlushStream(CActiveAEStream *stream);
   void PauseStream(CActiveAEStream *stream, bool pause);
+  void HoldStream(CActiveAEStream* stream);
   void StopSound(CActiveAESound *sound);
   void SetStreamAmplification(CActiveAEStream *stream, float amplify);
   void SetStreamReplaygain(CActiveAEStream *stream, float rgain);
@@ -339,8 +368,7 @@ protected:
 
   bool RunStages();
   bool HasWork();
-  CSampleBuffer* SyncStream(CActiveAEStream *stream);
-  bool IsTrueHDPassthrough() const;
+  CSampleBuffer* SyncStream(CActiveAEStream* stream);
 
   void ResampleSounds();
   bool ResampleSound(CActiveAESound *sound);
@@ -358,6 +386,9 @@ protected:
   std::chrono::milliseconds m_extTimeout;
   bool m_extError;
   unsigned int m_extErrorRetries{0};
+  //! No device opened, so the sink discards output; the device is retried on a backoff
+  bool m_sinkFallback{false};
+  XbmcThreads::EndTime<> m_fallbackRetry;
   bool m_extDrain;
   XbmcThreads::EndTime<> m_extDrainTimer;
   std::chrono::milliseconds m_extKeepConfig;

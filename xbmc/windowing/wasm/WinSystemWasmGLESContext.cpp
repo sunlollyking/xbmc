@@ -9,22 +9,31 @@
 #include "WinSystemWasmGLESContext.h"
 
 #include "OSScreenSaverWasm.h"
+#include "ServiceBroker.h"
 #include "VideoSyncWasm.h"
 #include "WasmClipboard.h"
 #include "WasmVsync.h"
 #include "WebGLCommit.h"
+#include "cores/RetroPlayer/process/wasm/RPProcessInfoWasm.h"
+#include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererOpenGLES.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecWebCodecs.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecWebCodecsBridge.h"
 #include "cores/VideoPlayer/Process/wasm/ProcessInfoWasm.h"
+#include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererWasmMedia.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererWebCodecs.h"
 #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "rendering/gles/ScreenshotSurfaceGLES.h"
 #include "settings/DisplaySettings.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WindowSystemFactory.h"
 
+#include "platform/wasm/MseBridge.h"
+
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -50,7 +59,9 @@ EMSCRIPTEN_WEBGL_CONTEXT_HANDLE CreateProxiedGLContext()
 {
   EmscriptenWebGLContextAttributes attrs;
   emscripten_webgl_init_context_attributes(&attrs);
-  attrs.alpha = EM_FALSE;
+  // The <video> of a media backend shows through where the GUI is transparent. The
+  // canvas has a black background otherwise.
+  attrs.alpha = EM_TRUE;
   attrs.depth = EM_TRUE;
   attrs.stencil = EM_TRUE;
   attrs.antialias = EM_FALSE;
@@ -75,13 +86,15 @@ void NotifyFirstFramePresented()
   });
 }
 
+// The canvas' size in device pixels, so the GUI renders as sharp as the display allows.
 void GetCanvasSize(int* width, int* height)
 {
   double w = 0;
   double h = 0;
   emscripten_get_element_css_size("#canvas", &w, &h);
-  *width = static_cast<int>(w);
-  *height = static_cast<int>(h);
+  const double ratio = CWinEventsWasm::DevicePixelRatio();
+  *width = static_cast<int>(std::lround(w * ratio));
+  *height = static_cast<int>(std::lround(h * ratio));
   if (*width <= 0)
     *width = 1280;
   if (*height <= 0)
@@ -110,6 +123,17 @@ CWinSystemWasmGLESContext::~CWinSystemWasmGLESContext()
     emscripten_webgl_destroy_context(m_webglContext);
 }
 
+void CWinSystemWasmGLESContext::SetCanvasSize(int width, int height)
+{
+  // Pointer positions arrive in CSS pixels: scale them by the drawing buffer
+  // pixels each CSS pixel of the canvas now holds.
+  double cssWidth = 0;
+  double cssHeight = 0;
+  emscripten_get_element_css_size("#canvas", &cssWidth, &cssHeight);
+  emscripten_set_canvas_element_size("#canvas", width, height);
+  WinEvents().SetPointerScale(cssWidth > 0 ? width / cssWidth : 1.0);
+}
+
 bool CWinSystemWasmGLESContext::InitWindowSystem()
 {
   VIDEOPLAYER::CRendererFactory::ClearRenderer();
@@ -117,12 +141,16 @@ bool CWinSystemWasmGLESContext::InitWindowSystem()
   CDVDVideoCodecWebCodecs::Register();
   CLinuxRendererGLES::Register();
   CRendererWebCodecs::Register();
+  CRendererWasmMedia::Register();
+  KODI::RETRO::CRPProcessInfoWasm::Register();
+  KODI::RETRO::CRPProcessInfoWasm::RegisterRendererFactory(
+      new KODI::RETRO::CRendererFactoryOpenGLES);
   CScreenshotSurfaceGLES::Register();
 
   int initW = 0;
   int initH = 0;
   GetCanvasSize(&initW, &initH);
-  emscripten_set_canvas_element_size("#canvas", initW, initH);
+  SetCanvasSize(initW, initH);
 
   m_webglContext = CreateProxiedGLContext();
   if (m_webglContext <= 0)
@@ -143,6 +171,13 @@ bool CWinSystemWasmGLESContext::InitWindowSystem()
 
   VSYNC::InstallPump();
 
+  // clang-format off
+  m_hdrDisplay = MAIN_THREAD_EM_ASM_INT(({
+    return window.matchMedia('(dynamic-range: high)').matches ? 1 : 0;
+  })) != 0;
+  // clang-format on
+  m_dolbyVision = mse_is_type_supported("video/mp4; codecs=\"dvh1.05.06\"") == 1;
+
   CLog::Log(LOGINFO, "WASM: using main-thread WebGL2 context proxied to the Kodi thread ({}x{})",
             initW, initH);
   return CWinSystemBase::InitWindowSystem();
@@ -162,7 +197,7 @@ bool CWinSystemWasmGLESContext::CreateNewWindow(const std::string& name,
                                                 bool fullScreen,
                                                 RESOLUTION_INFO& res)
 {
-  // Render at the viewport's CSS pixel size so mouse coordinates map 1:1.
+  // Render at the viewport's size in device pixels; pointer positions are scaled to match.
   int w = 0;
   int h = 0;
   GetCanvasSize(&w, &h);
@@ -170,7 +205,7 @@ bool CWinSystemWasmGLESContext::CreateNewWindow(const std::string& name,
   UpdateDesktopResolution(res, "Browser", w, h, static_cast<float>(VSYNC::RefreshRate()), 0);
   res.bFullScreen = fullScreen;
 
-  emscripten_set_canvas_element_size("#canvas", w, h);
+  SetCanvasSize(w, h);
 
   if (emscripten_webgl_get_current_context() != m_webglContext)
     emscripten_webgl_make_context_current(m_webglContext);
@@ -195,7 +230,7 @@ bool CWinSystemWasmGLESContext::DestroyWindow()
 
 bool CWinSystemWasmGLESContext::ResizeWindow(int newWidth, int newHeight, int newLeft, int newTop)
 {
-  emscripten_set_canvas_element_size("#canvas", newWidth, newHeight);
+  SetCanvasSize(newWidth, newHeight);
   SetWindowResolution(newWidth, newHeight);
   CRenderSystemGLES::ResetRenderSystem(newWidth, newHeight);
   m_nWidth = static_cast<unsigned int>(newWidth);
@@ -213,9 +248,9 @@ bool CWinSystemWasmGLESContext::SetFullScreen(bool fullScreen,
 void CWinSystemWasmGLESContext::ForceFullScreen(const RESOLUTION_INFO& resInfo)
 {
   // AppInboundProtocol calls us with the cached RES_DESKTOP on browser resize,
-  // so resInfo is stale.  Re-query the live canvas CSS size and update
-  // RES_DESKTOP + the cached mouse resolution so mouse events (which arrive in
-  // CSS pixels) stay identity-mapped to Kodi's GUI coordinate space.
+  // so resInfo is stale.  Re-query the live canvas size and update
+  // RES_DESKTOP + the cached mouse resolution so mouse events stay mapped to
+  // Kodi's GUI coordinate space.
   int w = 0;
   int h = 0;
   GetCanvasSize(&w, &h);
@@ -291,6 +326,26 @@ std::unique_ptr<CVideoSync> CWinSystemWasmGLESContext::GetVideoSync(CVideoRefere
 std::string CWinSystemWasmGLESContext::GetClipboardText()
 {
   return WASM_CLIPBOARD::ConsumePendingPasteText();
+}
+
+bool CWinSystemWasmGLESContext::UseNativeKeyboard()
+{
+  return !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+      CSettings::SETTING_INPUT_USEAPPLICATIONKEYBOARD);
+}
+
+CHDRCapabilities CWinSystemWasmGLESContext::GetDisplayHDRCapabilities() const
+{
+  CHDRCapabilities capabilities;
+  if (!m_hdrDisplay)
+    return capabilities;
+
+  // The browser converts HDR10 and HLG video for the display itself.
+  capabilities.SetHDR10();
+  capabilities.SetHLG();
+  if (m_dolbyVision)
+    capabilities.SetDolbyVision();
+  return capabilities;
 }
 
 std::unique_ptr<KODI::WINDOWING::IOSScreenSaver> CWinSystemWasmGLESContext::GetOSScreenSaverImpl()

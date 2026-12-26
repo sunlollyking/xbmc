@@ -25,6 +25,7 @@
 #include "application/ApplicationPlayer.h"
 #include "dialogs/GUIDialogMediaSource.h"
 #include "dialogs/GUIDialogProgress.h"
+#include "filesystem/AddonsDirectory.h"
 #include "filesystem/SourcesDirectory.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -172,7 +173,8 @@ void CGUIWindowPictures::UpdateButtons()
   // check we can slideshow or recursive slideshow
   int nFolders = m_vecItems->GetFolderCount();
   if (nFolders == m_vecItems->Size() ||
-      m_vecItems->GetPath() == "addons://sources/image/")
+      m_vecItems->GetPath() ==
+          XFILE::CAddonsDirectory::SourcesPathOf(MEDIA::MediaSection::PICTURES))
   {
     CONTROL_DISABLE(CONTROL_BTNSLIDESHOW);
   }
@@ -183,7 +185,8 @@ void CGUIWindowPictures::UpdateButtons()
   if (m_guiState.get() && !m_guiState->HideParentDirItems())
     nFolders--;
   if (m_vecItems->Size() == 0 || nFolders == 0 ||
-      m_vecItems->GetPath() == "addons://sources/image/")
+      m_vecItems->GetPath() ==
+          XFILE::CAddonsDirectory::SourcesPathOf(MEDIA::MediaSection::PICTURES))
   {
     CONTROL_DISABLE(CONTROL_BTNSLIDESHOW_RECURSIVE);
   }
@@ -197,9 +200,8 @@ void CGUIWindowPictures::OnPrepareFileItems(CFileItemList& items)
 {
   CGUIMediaWindow::OnPrepareFileItems(items);
 
-  for (int i=0;i<items.Size();++i )
-    if (StringUtils::EqualsNoCase(items[i]->GetLabel(), "folder.jpg"))
-      items.Remove(i);
+  erase_if(items, [](const std::shared_ptr<CFileItem>& item)
+           { return StringUtils::EqualsNoCase(item->GetLabel(), "folder.jpg"); });
 
   KODI::PICTURE::GroupLivePhotos(items);
 
@@ -331,7 +333,7 @@ bool CGUIWindowPictures::ShowPicture(int iItem, bool startSlideShow)
   //! @todo this should be reactive, based on a given event app player should stop the playback
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-  if (appPlayer->IsPlayingVideo())
+  if (appPlayer->IsPlayingVideo() || appPlayer->HasNextVideo())
     g_application.StopPlaying();
 
   CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
@@ -364,7 +366,11 @@ bool CGUIWindowPictures::ShowPicture(int iItem, bool startSlideShow)
   m_slideShowStarted = true;
   CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_SLIDESHOW);
   if (!startSlideShow)
-    m_viewControl.SetSelectedItem(slideShow.GetCurrentSlide()->GetPath());
+  {
+    const auto slide{slideShow.GetCurrentSlide()};
+    if (slide)
+      m_viewControl.SetSelectedItem(slide->GetPath());
+  }
 
   return true;
 }
@@ -375,7 +381,7 @@ void CGUIWindowPictures::OnShowPictureRecursive(const std::string& strPath)
   //! @todo this should be reactive, based on a given event app player should stop the playback
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-  if (appPlayer->IsPlayingVideo())
+  if (appPlayer->IsPlayingVideo() || appPlayer->HasNextVideo())
     g_application.StopPlaying();
 
   CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
@@ -561,7 +567,7 @@ void CGUIWindowPictures::LoadPlayList(const std::string& strPlayList)
     //! @todo this should be reactive, based on a given event app player should stop the playback
     const auto& components = CServiceBroker::GetAppComponents();
     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-    if (appPlayer->IsPlayingVideo())
+    if (appPlayer->IsPlayingVideo() || appPlayer->HasNextVideo())
       g_application.StopPlaying();
 
     CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
@@ -611,7 +617,7 @@ std::string CGUIWindowPictures::GetStartFolder(const std::string &dir)
 {
   if (StringUtils::EqualsNoCase(dir, "plugins") ||
       StringUtils::EqualsNoCase(dir, "addons"))
-    return "addons://sources/image/";
+    return XFILE::CAddonsDirectory::SourcesPathOf(MEDIA::MediaSection::PICTURES);
 
   SetupShares();
   std::vector<CMediaSource> shares;

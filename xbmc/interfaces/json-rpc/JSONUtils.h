@@ -9,15 +9,18 @@
 #pragma once
 
 #include "JSONRPCUtils.h"
-#include "playlists/SmartPlayList.h"
+#include "interfaces/PlaybackValues.h"
+#include "media/LibraryQuery.h"
 #include "utils/JSONVariantParser.h"
 #include "utils/JSONVariantWriter.h"
 #include "utils/SortUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 
+#include <set>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 class CDateTime;
@@ -48,22 +51,24 @@ namespace JSONRPC
   public:
     static void MillisecondsToTimeObject(int time, CVariant &result)
     {
-      int ms = time % 1000;
-      result["milliseconds"] = ms;
-      time = (time - ms) / 1000;
-
-      int s = time % 60;
-      result["seconds"] = s;
-      time = (time - s) / 60;
-
-      int m = time % 60;
-      result["minutes"] = m;
-      time = (time -m) / 60;
-
-      result["hours"] = time;
+      KODI::INTERFACES::MillisecondsToTimeObject(time, result);
     }
 
   protected:
+    //! Empty when the value is not an array.
+    static std::set<std::string> FieldNames(const CVariant& properties)
+    {
+      std::set<std::string> fields;
+      if (properties.isArray())
+      {
+        for (CVariant::const_iterator_array field = properties.begin_array();
+             field != properties.end_array(); ++field)
+          fields.insert(field->asString());
+      }
+
+      return fields;
+    }
+
     static void HandleLimits(const CVariant &parameterObject, CVariant &result, int size, int &start, int &end)
     {
       if (size < 0)
@@ -158,7 +163,9 @@ namespace JSONRPC
                                         const std::string& key,
                                         unsigned int position)
     {
-      return IsValueMember(parameterObject, key) ? parameterObject[key] : parameterObject[position];
+      if (const CVariant* value = parameterObject.find(key))
+        return *value;
+      return parameterObject[position];
     }
 
     /*!
@@ -181,11 +188,11 @@ namespace JSONRPC
                                         unsigned int position,
                                         const CVariant& fallback)
     {
-      return IsValueMember(parameterObject, key)
-                 ? parameterObject[key]
-                 : ((parameterObject.isArray() && parameterObject.size() > position)
-                        ? parameterObject[position]
-                        : fallback);
+      if (const CVariant* value = parameterObject.find(key))
+        return *value;
+      return (parameterObject.isArray() && parameterObject.size() > position)
+                 ? parameterObject[position]
+                 : fallback;
     }
 
     /*!
@@ -421,7 +428,8 @@ namespace JSONRPC
 
     static inline bool ParameterNotNull(const CVariant& parameterObject, const std::string& key)
     {
-      return parameterObject.isMember(key) && !parameterObject[key].isNull();
+      const CVariant* value = parameterObject.find(key);
+      return value && !value->isNull();
     }
 
     /*!
@@ -460,7 +468,8 @@ namespace JSONRPC
       else
         xspObj["rules"] = filter;
 
-      KODI::PLAYLIST::CSmartPlaylist playlist;
+      // Temporary: v14's filter on the library query; JSON-RPC v15 replaces this helper
+      KODI::MEDIA::CLibraryQuery playlist;
       return playlist.Load(xspObj) && playlist.SaveAsJson(xsp, false);
     }
   };

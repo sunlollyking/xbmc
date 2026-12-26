@@ -67,7 +67,7 @@ CGUIDialogNetworkSetup::CGUIDialogNetworkSetup(void)
 {
   m_protocol = 0;
   m_confirmed = false;
-  m_loadType = KEEP_IN_MEMORY;
+  SetLoadType(KEEP_IN_MEMORY);
 }
 
 CGUIDialogNetworkSetup::~CGUIDialogNetworkSetup() = default;
@@ -152,7 +152,7 @@ bool CGUIDialogNetworkSetup::ShowAndGetNetworkAddress(std::string &path)
   dialog->Initialize();
   if (!dialog->SetPath(path))
   {
-    HELPERS::ShowOKDialogText(CVariant{ 10218 }, CVariant{ 39103 });
+    HELPERS::ShowOKDialogText(CVariant{10128}, CVariant{39103});
     return false;
   }
 

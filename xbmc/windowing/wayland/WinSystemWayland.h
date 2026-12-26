@@ -100,7 +100,8 @@ public:
   std::vector<std::string> GetConnectedOutputs() override;
 
   // winevents override
-  bool MessagePump() override;
+  void PumpInputEvents() override;
+  void WaitForEvent(std::chrono::milliseconds timeout) override;
 
 protected:
   std::unique_ptr<KODI::WINDOWING::IOSScreenSaver> GetOSScreenSaverImpl() override;
@@ -159,6 +160,7 @@ private:
                              bool sizeIncludesDecoration,
                              bool mustAck = false,
                              std::uint32_t configureSerial = 0u);
+  RESOLUTION FindOrAddCustomResolution(CSizeInt size, float refreshRate, std::string const& output);
   struct Sizes
   {
     CSizeInt surfaceSize;

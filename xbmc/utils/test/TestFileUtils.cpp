@@ -25,8 +25,7 @@ TEST(TestFileUtils, DeleteItem_CFileItemPtr)
   ASSERT_NE(nullptr, (tmpfile = XBMC_CREATETEMPFILE("")));
   tmpfilepath = XBMC_TEMPFILEPATH(tmpfile);
 
-  CFileItemPtr item(new CFileItem(tmpfilepath));
-  item->SetPath(tmpfilepath);
+  CFileItemPtr item(new CFileItem(tmpfilepath, tmpfilepath));
   item->SetFolder(false);
   item->Select(true);
   tmpfile->Close();  //Close tmpfile before we try to delete it
@@ -60,6 +59,20 @@ TEST(TestFileUtils, AnEmptyPlaylistsPathSharesNothing)
   EXPECT_FALSE(CFileUtils::RemoteAccessAllowed("special://temp/remote-access.txt"));
 
   settings->SetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH, before);
+}
+
+//! \brief An always-allowed root is allowed with or without its trailing slash
+TEST(TestFileUtils, RemoteAccessAllowsARootWithOrWithoutItsSlash)
+{
+  for (const char* path :
+       {"library://video", "library://video/", "library://video/movies/titles/",
+        "library://video_flat", "library://music", "library://music/", "addons://sources",
+        "addons://sources/video/", "sources://video", "sources://video/", "sources://video/movies",
+        "special://skin", "upnp://", "plugin://plugin.video.x", "virtualpath://upnproot",
+        "virtualpath://upnproot/"})
+  {
+    EXPECT_TRUE(CFileUtils::RemoteAccessAllowed(path)) << path;
+  }
 }
 
 /* Executing RenameFile() requires input from the user */

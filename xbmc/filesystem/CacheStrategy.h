@@ -10,6 +10,7 @@
 
 #include "threads/Event.h"
 
+#include <atomic>
 #include <stdint.h>
 #include <string>
 
@@ -33,8 +34,10 @@ public:
   virtual int WriteToCache(const char *pBuffer, size_t iSize) = 0;
   virtual int ReadFromCache(char *pBuffer, size_t iMaxSize) = 0;
   virtual int64_t WaitForData(uint32_t iMinAvail, std::chrono::milliseconds timeout) = 0;
+  virtual CEvent& GetSpaceEvent() { return m_space; }
 
   virtual int64_t Seek(int64_t iFilePosition) = 0;
+  virtual bool IsReadPositionValid() { return true; }
 
   /*!
    \brief Reset cache position
@@ -57,7 +60,7 @@ public:
 
   CEvent m_space;
 protected:
-  bool  m_bEndOfInput = false;
+  std::atomic<bool> m_bEndOfInput{false};
 };
 
 /**
@@ -93,9 +96,9 @@ protected:
   IFile*   m_cacheFileRead;
   IFile*   m_cacheFileWrite;
   CEvent*  m_hDataAvailEvent;
-  int64_t m_nStartPosition = 0;
-  int64_t m_nWritePosition = 0;
-  int64_t m_nReadPosition = 0;
+  std::atomic<int64_t> m_nStartPosition{0};
+  std::atomic<int64_t> m_nWritePosition{0};
+  std::atomic<int64_t> m_nReadPosition{0};
 };
 
 class CDoubleCache : public CCacheStrategy{
@@ -110,8 +113,10 @@ public:
   int WriteToCache(const char *pBuffer, size_t iSize) override;
   int ReadFromCache(char *pBuffer, size_t iMaxSize) override;
   int64_t WaitForData(uint32_t iMinAvail, std::chrono::milliseconds timeout) override;
+  CEvent& GetSpaceEvent() override;
 
   int64_t Seek(int64_t iFilePosition) override;
+  bool IsReadPositionValid() override;
   bool Reset(int64_t iSourcePosition) override;
   void EndOfInput() override;
   bool IsEndOfInput() override;

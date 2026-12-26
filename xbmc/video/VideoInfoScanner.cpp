@@ -16,7 +16,7 @@
 #include "SetInfoTag.h"
 #include "URL.h"
 #include "Util.h"
-#include "VideoInfoDownloader.h"
+#include "addons/Scraper.h"
 #include "cores/VideoPlayer/DVDFileInfo.h"
 #include "dialogs/GUIDialogExtendedProgressBar.h"
 #include "dialogs/GUIDialogProgress.h"
@@ -32,7 +32,6 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "interfaces/AnnouncementManager.h"
-#include "messaging/helpers/DialogHelper.h"
 #include "messaging/helpers/DialogOKHelper.h"
 #include "playlists/PlayListFileItemClassify.h"
 #include "resources/LocalizeStrings.h"
@@ -59,15 +58,19 @@
 #include "video/FilenameAttributes.h"
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoManagerTypes.h"
 #include "video/VideoThumbLoader.h"
 #include "video/VideoUtils.h"
 #include "video/dialogs/GUIDialogVideoManagerVersions.h"
+#include "video/geometry/ContentGeometryScanner.h"
+#include "video/geometry/GeometrySettings.h"
 
 #include <algorithm>
 #include <chrono>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <string>
@@ -79,7 +82,6 @@ using namespace ADDON;
 using namespace KODI::MESSAGING;
 using namespace KODI;
 
-using KODI::MESSAGING::HELPERS::DialogResponse;
 using KODI::UTILITY::CDigest;
 
 namespace
@@ -118,6 +120,33 @@ std::string GetExtrasFolder(std::string_view directory, const std::string& path)
     URIUtils::RemoveSlashAtEnd(current);
   }
   return {};
+}
+
+/*!
+ * \brief The name of the folder a movie is named by when folder names are used, the folder
+ *        CFileItem::GetMovieName(true) takes its title from. Unlike that title, the name is only
+ *        decoded where the path is URL encoded, so that a '+' in it, as in an attribute's value,
+ *        stays a '+'.
+ */
+std::string GetMovieFolderName(const CFileItem& item)
+{
+  std::string path{item.GetPath()};
+  if (URIUtils::IsStack(path))
+  {
+    // A stack is named by the folder of its title
+    path = CStackDirectory::GetStackTitlePath(path);
+    if (path.empty() || URIUtils::IsStack(path))
+      return {};
+    path = CFileItem{URIUtils::GetDirectory(path), true}.GetBaseMoviePath(true);
+  }
+  else
+    path = item.GetBaseMoviePath(true);
+
+  URIUtils::RemoveSlashAtEnd(path);
+  std::string name{URIUtils::GetFileName(path)};
+  if (URIUtils::HasEncodedFilename(CURL{path}))
+    name = CURL::Decode(name);
+  return name;
 }
 
 //! \brief The grouping of similar videos setting, for logging
@@ -160,6 +189,8 @@ CVideoInfoScanner::CVideoInfoScanner()
   : m_advancedSettings(CServiceBroker::GetSettingsComponent()->GetAdvancedSettings())
 {
   m_scanAll = false;
+  // What a scan writes comes from NFO files, or the record an item had before
+  m_database.SetAnnounceFileChanges(false);
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
 
@@ -170,9 +201,6 @@ CVideoInfoScanner::CVideoInfoScanner()
 
 CVideoInfoScanner::~CVideoInfoScanner()
 {
-  // Clear cache for all used scrapers
-  for (auto& [_, scraper] : m_scraperCache)
-    scraper->ClearCache();
 }
 
   void CVideoInfoScanner::Process()
@@ -216,8 +244,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
       CLog::Log(LOGINFO, "VideoInfoScanner: Starting scan .. (grouping of similar videos is {})",
                 SimilarVideoScanActionToStr(m_similarVideoAction));
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
-                                                         "OnScanStarted");
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::ScanStarted{}});
 
       // Database operations should not be canceled
       // using Interrupt() while scanning as it could
@@ -322,8 +350,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
     }
 
     m_bRunning = false;
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
-                                                       "OnScanFinished");
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::ScanFinished{}});
 
     if (m_handle)
       m_handle->MarkFinished();
@@ -464,6 +492,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
       { // need to fetch the folder
         CDirectory::GetDirectory(strDirectory, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
                                  DIR_FLAG_DEFAULTS);
+        NoteListed(items);
 
         // mark subfolders whose stored fast hash matches the listing mtime digest;
         // the disc structure probes in Stack() and the recursion loop (which also
@@ -518,8 +547,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
             hashed.Add(item);
             continue;
           }
-          auto folder{std::make_shared<CFileItem>(*item)};
-          folder->SetPath(discFolder);
+          auto folder{std::make_shared<CFileItem>(*item, discFolder)};
           folder->SetFolder(true);
           hashed.Add(folder);
         }
@@ -571,6 +599,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
       {
         CDirectory::GetDirectory(strDirectory, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
                                  DIR_FLAG_DEFAULTS);
+        NoteListed(items);
         items.SetPath(strDirectory);
 
         // force sorting consistency to avoid hash mismatch between platforms
@@ -586,8 +615,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
       }
       else
       {
-        CFileItemPtr item(new CFileItem(URIUtils::GetFileName(strDirectory)));
-        item->SetPath(strDirectory);
+        CFileItemPtr item(new CFileItem(strDirectory, URIUtils::GetFileName(strDirectory)));
         item->SetFolder(true);
         items.Add(item);
         items.SetPath(URIUtils::GetParentPath(item->GetPath()));
@@ -903,6 +931,20 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
     bool setUpdated{false};
     ART::Artwork movieSetArt;
+    ART::Artwork setNfoArt;
+
+    // Wherever the set's art comes from, it follows the artwork level, as a movie's does
+    const int artLevel{CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+        CSettings::SETTING_VIDEOLIBRARY_ARTWORK_LEVEL)};
+    const bool addAll{artLevel == CSettings::VIDEOLIBRARY_ARTWORK_LEVEL_ALL};
+    const bool exactName{artLevel == CSettings::VIDEOLIBRARY_ARTWORK_LEVEL_BASIC};
+    const std::vector<std::string> movieSetArtTypes{
+        CVideoThumbLoader::GetArtTypes(MEDIA::TYPE::VIDEO_COLLECTION)};
+    const auto isWanted = [addAll, exactName, &movieSetArtTypes](const std::string& artType) {
+      return addAll ||
+             CVideoThumbLoader::IsArtTypeInWhitelist(artType, movieSetArtTypes, exactName);
+    };
+
     const std::string movieSetInfoPath{GetMovieSetInfoFolder(tag.m_set.GetTitle())};
     if (!movieSetInfoPath.empty())
     {
@@ -922,22 +964,21 @@ CVideoInfoScanner::~CVideoInfoScanner()
             tag.m_set.SetSortTitle(setTag.GetSortTitle());
           if (!setTag.GetOverview().empty())
             tag.m_set.SetOverview(setTag.GetOverview());
-          if (setTag.HasArt())
-            tag.m_set.SetArt(setTag.GetArt());
+          setNfoArt = setTag.GetArt();
           setUpdated = true;
         }
       }
 
       // Now look for art
       // Look for local art files first
-      const std::vector<std::string> movieSetArtTypes =
-          CVideoThumbLoader::GetArtTypes(MEDIA::TYPE::VIDEO_COLLECTION);
-      ART::AddLocalItemArtwork(movieSetArt, movieSetArtTypes, movieSetInfoPath, true, false, true);
+      if (artLevel != CSettings::VIDEOLIBRARY_ARTWORK_LEVEL_NONE)
+        ART::AddLocalItemArtwork(movieSetArt, movieSetArtTypes, movieSetInfoPath, addAll, exactName,
+                                 true);
 
       // If art specified in set.nfo use that next
-      if (movieSetArt.empty() && tag.m_set.HasArt())
-        for (auto& art : tag.m_set.GetArt())
-          if (CVideoThumbLoader::IsArtTypeInWhitelist(art.first, movieSetArtTypes, false))
+      if (movieSetArt.empty())
+        for (const auto& art : setNfoArt)
+          if (isWanted(art.first))
             movieSetArt.insert(art);
     }
     else
@@ -945,7 +986,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
       // No MSIF, so use the set art from the scraper (already in tag)
       tag.m_strPictureURL.Parse();
       for (const auto& url : tag.m_strPictureURL.GetUrls())
-        if (StringUtils::StartsWith(url.m_aspect, "set."))
+        if (StringUtils::StartsWith(url.m_aspect, "set.") && isWanted(url.m_aspect.substr(4)))
           movieSetArt.try_emplace(url.m_aspect.substr(4), url.m_url);
     }
     if (!movieSetArt.empty())
@@ -1248,10 +1289,10 @@ CVideoInfoScanner::~CVideoInfoScanner()
     ADDON::CScraper::UniqueIDs uniqueIDs;
     // The ids a refresh looks the show up by are those it has, which an identifier in its name
     // may contradict, and are those its details were already read by
-    if (info2->IsPython() && !m_uniqueIDs.empty() && !(pURL && pURL->HasUrls()))
+    if (!m_uniqueIDs.empty() && !(pURL && pURL->HasUrls()))
       uniqueIDs = m_uniqueIDs;
-    else if (info2->IsPython() && CFilenameAttributes(movieTitle, &m_regexpCache)
-                                      .GetIdentifier(identifierType, identifier))
+    else if (CFilenameAttributes(movieTitle, &m_regexpCache)
+                 .GetIdentifier(identifierType, identifier))
       uniqueIDs = {{identifierType, identifier}};
     if (!uniqueIDs.empty())
     {
@@ -1363,8 +1404,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
         continue;
       }
 
-      CFileItem partItem{*item};
-      partItem.SetPath(path);
+      CFileItem partItem{*item, path};
       partItem.SetDynPath(path);
 
       partItem.GetVideoInfoTag()->m_streamDetails.Reset();
@@ -1446,7 +1486,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
     if (knownDurations == paths.size())
     {
       if (totalDuration > 0)
-        streamDetails.SetVideoDuration(0, totalDuration);
+        streamDetails.SetAllVideoDurations(totalDuration);
 
       // Nfo streamdetails describe the stack as a whole, so they are what it keeps
       if (!tag->HasNFOStreamDetails())
@@ -1454,11 +1494,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
       // Record where each part ends, so that playback does not have to derive the durations again
       // (a resolved bluray:// playlist cannot be demuxed for its duration)
-      if (CVideoDatabase db; db.Open())
-        db.SetStackTimes(stackPath, times);
-      else
-        CLog::LogF(LOGERROR, "Unable to open the video database to store the stack times for {}",
-                   CURL::GetRedacted(stackPath));
+      LIBRARY::SetStackTimes(stackPath, times);
     }
     else
       CLog::LogF(LOGDEBUG,
@@ -1469,7 +1505,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
     CLog::LogF(LOGDEBUG, "Resolved {} of {} parts of {} to {} ({}s total)", blurays, paths.size(),
                CURL::GetRedacted(originalPath), CURL::GetRedacted(stackPath), totalDuration);
 
-    item->SetProperty(ITEM::PROPERTY::ORIGINAL_LISTITEM_URL, originalPath);
+    item->SetProperty(ITEM::PROPERTY::UNRESOLVED_PATH, originalPath);
     return true;
   }
 
@@ -1517,6 +1553,38 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
     CLog::LogF(LOGDEBUG, "Applied {} of {} recorded playlists to {}", applied, paths.size(),
                CURL::GetRedacted(originalPath));
+    return true;
+  }
+
+  // Gives an nfo entry after the first of a stacked movie a file of its own: the stack with the
+  // playlists the entry records for its parts, or the one playlist it records of the stack's only
+  // bluray, as an extra or a version on that disc. Returns false where the entry records neither,
+  // or the playlist could be on more than one disc, as it would then take the stack's own file.
+  bool PlaceStackEntry(CFileItem* item,
+                       const std::string& stackPath,
+                       const std::vector<XFILE::StackPartPlaylist>& stackParts,
+                       int playlist)
+  {
+    item->SetDynPath(stackPath);
+    item->GetVideoInfoTag()->SetFileNameAndPath(stackPath);
+    if (!stackParts.empty())
+    {
+      if (!ApplyStackParts(item, stackParts))
+        return false;
+      ResolveBlurayStack(item, false);
+      return true;
+    }
+    if (playlist < 0)
+      return false;
+
+    std::vector<std::string> paths;
+    if (!CStackDirectory::GetPaths(stackPath, paths) || std::ranges::count_if(paths, IsBluray) != 1)
+      return false;
+
+    const std::string path{
+        URIUtils::GetBlurayPlaylistPath(*std::ranges::find_if(paths, IsBluray), playlist)};
+    item->SetDynPath(path);
+    item->GetVideoInfoTag()->SetFileNameAndPath(path);
     return true;
   }
 
@@ -1601,6 +1669,17 @@ CVideoInfoScanner::~CVideoInfoScanner()
     return edition;
   }
 
+  bool CVideoInfoScanner::GetMovieIdentifier(const CFileItem& item,
+                                             bool dirNames,
+                                             const CFilenameAttributes& filenameAttributes,
+                                             std::string& identifierType,
+                                             std::string& identifier) const
+  {
+    return filenameAttributes.GetIdentifier(identifierType, identifier) ||
+           CFilenameAttributes(item.GetMovieName(dirNames), &m_regexpCache)
+               .GetIdentifier(identifierType, identifier);
+  }
+
   CInfoScanner::InfoRet CVideoInfoScanner::RetrieveInfoForMovie(CFileItem* pItem,
                                                                 bool bDirNames,
                                                                 ScraperPtr& info2,
@@ -1631,21 +1710,17 @@ CVideoInfoScanner::~CVideoInfoScanner()
     //! available filesystem characters. ex. "directors cut" in file name vs "Director's Cut"
     std::string editionFromFilename{filenameAttributes.GetEdition()};
 
-    // Neither a disc nor a stack may have a filename that says anything about the movie, so when
-    // each movie is in its own folder the edition is taken from the folder name instead - either
-    // as an attribute pair (ex. "[edition=Director's Cut]") or, failing that, as an edition name
-    // spelt out in the folder name itself
-    if (const std::string & path{pItem->GetPath()}; editionFromFilename.empty() &&
-                                                    (bDirNames || m_useFolderNames) &&
-                                                    (URIUtils::IsStack(path) || IsDisc(path)))
+    // When each movie is in its own folder an edition the filename doesn't give is taken from the
+    // folder name instead, as an attribute pair (ex. "[edition=Director's Cut]"). Neither a disc
+    // nor a stack may have a filename that says anything about the movie, so for those an edition
+    // name spelt out in the folder's title is also looked for.
+    if (const bool discOrStack{URIUtils::IsStack(pItem->GetPath()) || IsDisc(pItem->GetPath())};
+        editionFromFilename.empty() && (bDirNames || (m_useFolderNames && discOrStack)))
     {
-      if (const std::string folderName{pItem->GetMovieName(true)}; !folderName.empty())
-      {
-        const CFilenameAttributes folderAttributes(folderName, &m_regexpCache);
-        editionFromFilename = folderAttributes.GetEdition();
-        if (editionFromFilename.empty())
-          editionFromFilename = GetEditionFromFolderName(folderName);
-      }
+      editionFromFilename =
+          CFilenameAttributes(GetMovieFolderName(*pItem), &m_regexpCache).GetEdition();
+      if (editionFromFilename.empty() && discOrStack)
+        editionFromFilename = GetEditionFromFolderName(pItem->GetMovieName(true));
     }
 
     // Handle sets, filename-derived edition, bluray playlist(s) (if any) and add to the library
@@ -1713,6 +1788,10 @@ CVideoInfoScanner::~CVideoInfoScanner()
                            item.GetVideoInfoTag()->GetAssetInfo().GetType() !=
                                VideoAssetType::UNKNOWN};
 
+      // The entries after the first are placed from the stack the scan found
+      const std::string stackPath{URIUtils::IsStack(item.GetDynPath()) ? item.GetDynPath()
+                                                                       : std::string{}};
+
       // Refreshing the recorded playlists gives the durations, and so the stack times, that the
       // nfo does not hold. A part the nfo records no playlist for stays the disc.
       if (URIUtils::IsStack(item.GetDynPath()) && ApplyStackParts(&item, loader->GetStackParts()))
@@ -1763,6 +1842,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
       if (tag->IsDefaultVideoVersion())
         defaultVersionFileId = tag->m_iFileId; // Updated in AddMovie()
 
+      // The files of the movie and of the entries placed on its stack
+      std::set<std::string> stackEntryFiles{item.GetDynPath()};
+
       // Look for versions and extras (ie. subsequent <movie> entries in the .nfo file), each
       // marked by its <videoassettype>. Reuse the loader.
       int index{1};
@@ -1791,6 +1873,18 @@ CVideoInfoScanner::~CVideoInfoScanner()
           item.SetProperty(ITEM::PROPERTY::BLURAY_PLAYLIST, playlist);
         else
           item.ClearProperty(ITEM::PROPERTY::BLURAY_PLAYLIST);
+
+        // A file holds one version or extra, so an entry of a stack is skipped where it would be
+        // left with the stack's file, or placed on the file of the movie or of an entry before it,
+        // as where the only part its playlists differ on has left the stack
+        if (!stackPath.empty() && (!PlaceStackEntry(&item, stackPath, loader->GetStackParts(),
+                                                    loader->GetBlurayPlaylist()) ||
+                                   !stackEntryFiles.emplace(item.GetDynPath()).second))
+        {
+          CLog::LogF(LOGDEBUG, "Entry {} of the nfo of {} records no file of its own - skipped",
+                     index, CURL::GetRedacted(stackPath));
+          continue;
+        }
 
         // Keep properties only if advancedsettings.xml says so
         if (!m_advancedSettings->m_bVideoLibraryImportWatchedState)
@@ -1851,10 +1945,10 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
     std::string identifierType;
     std::string identifier;
-    // The ids a refresh looks the movie up by come first: an identifier in the file name may name
-    // another film, and the ids are those its details were already read by
-    if (info2->IsPython() && m_uniqueIDs.empty() &&
-        filenameAttributes.GetIdentifier(identifierType, identifier))
+    // The ids a refresh looks the movie up by come first: an identifier in the file or folder
+    // name may name another film, and the ids are those its details were already read by
+    if (m_uniqueIDs.empty() &&
+        GetMovieIdentifier(*pItem, bDirNames, filenameAttributes, identifierType, identifier))
     {
       const ADDON::CScraper::UniqueIDs uniqueIDs{{identifierType, identifier}};
       if (GetDetails(pItem, uniqueIDs, url, info2,
@@ -1864,7 +1958,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
         return HandleMovieSetAndVersions();
     }
 
-    if (info2->IsPython() && !m_uniqueIDs.empty() && !(pURL && pURL->HasUrls()) &&
+    if (!m_uniqueIDs.empty() && !(pURL && pURL->HasUrls()) &&
         GetDetails(pItem, m_uniqueIDs, url, info2,
                    (result == InfoType::COMBINED || result == InfoType::OVERRIDE) ? loader.get()
                                                                                   : nullptr,
@@ -1943,8 +2037,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
     std::string identifierType;
     std::string identifier;
-    if (info2->IsPython() &&
-        CFilenameAttributes(movieTitle, &m_regexpCache).GetIdentifier(identifierType, identifier))
+    if (CFilenameAttributes(movieTitle, &m_regexpCache).GetIdentifier(identifierType, identifier))
     {
       const ADDON::CScraper::UniqueIDs uniqueIDs{{identifierType, identifier}};
       if (GetDetails(pItem, uniqueIDs, url, info2,
@@ -2008,25 +2101,32 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
     InfoRet ret = OnProcessSeriesFolder(files, scraper, useLocal, showInfo, progress);
 
-    if (ret == InfoRet::ADDED)
+    // A show just added was written with its season art
+    if (ret == InfoRet::ADDED && !alreadyHasArt)
     {
       KODI::ART::SeasonsArtwork seasonArt;
       m_database.GetTvShowSeasonArt(showID, seasonArt);
 
-      const bool updateSeasonArt{
-          alreadyHasArt ||
-          std::ranges::any_of(seasonArt, [](const auto& i) { return i.second.empty(); })};
-      if (updateSeasonArt)
+      // Only a season of the show's episodes asks the scraper for art again: the row for all
+      // seasons, and a season without episodes, often have none to be had
+      EpisodeFileMap episodes;
+      m_database.GetEpisodeMap(static_cast<int>(showID), episodes);
+      std::set<int> seasonsOfEpisodes;
+      for (const auto& [_, episode] : episodes)
+        seasonsOfEpisodes.insert(episode.season);
+      if (std::ranges::any_of(seasonArt, [](const auto& i) { return i.second.empty(); }))
       {
-        if (!alreadyHasArt && !item->IsPlugin() && scraper->ID() != "metadata.local")
+        const bool seasonOfEpisodesWithoutArt{std::ranges::any_of(
+            seasonArt, [&seasonsOfEpisodes](const auto& i)
+            { return i.second.empty() && seasonsOfEpisodes.contains(i.first); })};
+        if (!item->IsPlugin() && seasonOfEpisodesWithoutArt)
         {
-          CVideoInfoDownloader loader(scraper);
           CVideoInfoTag tag{showInfo};
-          loader.GetArtwork(tag); // Can alter other fields in the tag
+          scraper->GetArtwork(tag); // Can alter other fields in the tag
           showInfo.m_strPictureURL = tag.m_strPictureURL; // We only want artwork
         }
         const CVideoInfoScannerArt::UseRemoteArtWithLocalScraper useRemoteArt{
-            scraper->ID() == "metadata.local" && m_advancedSettings->m_bNoRemoteArtWithLocalScraper
+            scraper->IsLocalInformationOnly() && m_advancedSettings->m_bNoRemoteArtWithLocalScraper
                 ? CVideoInfoScannerArt::UseRemoteArtWithLocalScraper::NO
                 : CVideoInfoScannerArt::UseRemoteArtWithLocalScraper::YES};
         CVideoInfoScannerArt::GetSeasonThumbs(
@@ -2095,7 +2195,12 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
         // Listing that ignores files inside and below folders containing .nomedia files.
         CDirectory::EnumerateDirectory(
-            item->GetPath(), [&items](const std::shared_ptr<CFileItem>& item) { items.Add(item); },
+            item->GetPath(),
+            [this, &items](const std::shared_ptr<CFileItem>& item)
+            {
+              items.Add(item);
+              m_listedFolders.insert(URIUtils::GetDirectory(item->GetPath()));
+            },
             [](const std::shared_ptr<CFileItem>& folder) { return !HasNoMedia(folder->GetPath()); },
             true, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(), flags);
 
@@ -2158,16 +2263,20 @@ CVideoInfoScanner::~CVideoInfoScanner()
     // since we're doing this now anyway, should other items be stacked?
     items.Sort(SortBy::PATH, SortOrder::ASCENDING);
 
-    // If found VIDEO_TS.IFO or INDEX.BDMV then we are dealing with Blu-ray or DVD files on disc
-    // somewhere in the directory tree. Assume that all other files/folders in the same folder
-    // with VIDEO_TS or BDMV can be ignored.
+    // If found VIDEO_TS.IFO, INDEX.BDMV or INDEX.BDM then we are dealing with DVD, Blu-ray or
+    // AVCHD files on disc somewhere in the directory tree. Assume that all other files/folders in
+    // the same folder with VIDEO_TS or BDMV can be ignored.
     // THere can be a BACKUP/INDEX.BDMV which needs to be ignored (and broke the old while loop here)
 
-    // A local Windows path is separated by backslashes
+    // A Blu-ray's index is INDEX.BDMV, and an AVCHD disc's INDEX.BDM
+    const auto isIndex = [](const std::string& upperFile)
+    { return upperFile == "INDEX.BDMV" || upperFile == "INDEX.BDM"; };
+
+    // A local Windows path is separated by backslashes. INDEX.BDM is a prefix of both indexes.
     const auto isBackupIndex = [](const std::string& upperPath)
     {
-      return upperPath.find("BACKUP/INDEX.BDMV") != std::string::npos ||
-             upperPath.find("BACKUP\\INDEX.BDMV") != std::string::npos;
+      return upperPath.find("BACKUP/INDEX.BDM") != std::string::npos ||
+             upperPath.find("BACKUP\\INDEX.BDM") != std::string::npos;
     };
 
     // Get folders to remove
@@ -2177,7 +2286,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
       const std::string file = StringUtils::ToUpper(item->GetPath());
       if (file.find("VIDEO_TS.IFO") != std::string::npos)
         foldersToRemove.emplace_back(StringUtils::ToUpper(URIUtils::GetDirectory(file)));
-      if (file.find("INDEX.BDMV") != std::string::npos && !isBackupIndex(file))
+      if (isIndex(URIUtils::GetFileName(file)) && !isBackupIndex(file))
         foldersToRemove.emplace_back(
             StringUtils::ToUpper(URIUtils::GetParentPath(URIUtils::GetDirectory(file))));
     }
@@ -2193,8 +2302,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
                return (std::count_if(foldersToRemove.begin(), foldersToRemove.end(),
                                      [&](const std::string& removePath)
                                      { return path.rfind(removePath, 0) == 0; }) > 0) &&
-                      file != "VIDEO_TS.IFO" &&
-                      (file != "INDEX.BDMV" || isBackupIndex(fileAndPath));
+                      file != "VIDEO_TS.IFO" && (!isIndex(file) || isBackupIndex(fileAndPath));
              });
 
     bool hasEpisodeCandidates = false;
@@ -2366,7 +2474,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
     const ContentType content{
         !scraper || contentOverride != ContentType::NONE ? contentOverride : scraper->Content()};
-    const bool usingLocalScraper{!scraper || scraper->ID() == "metadata.local"};
+    const bool usingLocalScraper{!scraper || scraper->IsLocalInformationOnly()};
     const CVideoInfoScannerArt::UseRemoteArtWithLocalScraper useRemoteArt{
         usingLocalScraper && m_advancedSettings->m_bNoRemoteArtWithLocalScraper
             ? CVideoInfoScannerArt::UseRemoteArtWithLocalScraper::NO
@@ -2410,8 +2518,6 @@ CVideoInfoScanner::~CVideoInfoScanner()
     CVideoInfoTag &movieDetails = *pItem->GetVideoInfoTag();
     if (movieDetails.m_basePath.empty())
       movieDetails.m_basePath = pItem->GetBaseMoviePath(videoFolder);
-    movieDetails.m_parentPathID =
-        m_database.AddPath(URIUtils::GetParentPath(movieDetails.m_basePath));
 
     movieDetails.m_strFileNameAndPath = path;
 
@@ -2435,24 +2541,86 @@ CVideoInfoScanner::~CVideoInfoScanner()
       // NFO - Library import (ImportFromXML)
       // MEDIA - Bluray (ResolveBlurayPlaylist())
       // EXTERNAL - Plugin content (CVideoTagLoaderPlugin)
+
+      // The folder the subtitles are looked for in is read from the cache where the scan has just
+      // listed it, but not one holding a disc folder, which it finds by name, nor that of a video it
+      // is given, as a refresh is.
+      std::string subtitleFolder;
+      std::string videoName;
+      CUtil::GetVideoBasePathAndFileName(pItem->GetSubtitleAnchorPath(), subtitleFolder, videoName);
+      const int listingFlags{m_listedFolders.contains(subtitleFolder) ? DIR_FLAG_READ_CACHE
+                                                                      : DIR_FLAG_DEFAULTS};
       if (!movieDetails.HasStreamDetails())
       {
-        if (CDVDFileInfo::GetFileStreamDetails(pItem))
+        // The episodes of a file are added one after the other, and the file is probed for the
+        // first of them only: each still has its own external subtitles.
+        if (m_lastProbed && m_lastProbed->first == path)
+        {
+          CDVDFileInfo::AddExternalSubtitles(*pItem, m_lastProbed->second, listingFlags);
+          CLog::LogF(LOGDEBUG, "Filestream details of video file {} already extracted",
+                     CURL::GetRedacted(path));
+        }
+        else if (CStreamDetails probed;
+                 CDVDFileInfo::GetFileStreamDetails(pItem, listingFlags, &probed))
+        {
+          m_lastProbed.emplace(path, std::move(probed));
           CLog::LogF(LOGDEBUG, "Extracted filestream details from video file {}",
                      CURL::GetRedacted(path));
+        }
         else
           CLog::LogF(LOGDEBUG, "No filestream details extracted from video file {}",
                      CURL::GetRedacted(path));
       }
       else if (movieDetails.HasNFOStreamDetails())
         CLog::LogF(LOGDEBUG, "Filestream details from NFO file for {}", CURL::GetRedacted(path));
+      else if (URIUtils::IsBlurayPath(path) || URIUtils::IsBDFile(path))
+      {
+        // A bluray's streams are read from its playlist, so it isn't probed, but the player loads
+        // its external subtitles too. A dvd's aren't looked for, as the player loads none.
+        CDVDFileInfo::AddExternalSubtitles(*pItem, movieDetails.m_streamDetails, listingFlags);
+        CLog::LogF(LOGDEBUG, "Filestream details from the playlist of bluray {}",
+                   CURL::GetRedacted(path));
+      }
+      else if (const std::string firstPart{URIUtils::IsStack(path)
+                                               ? CStackDirectory::GetFirstStackedFile(path)
+                                               : std::string{}};
+               URIUtils::IsBlurayPath(firstPart) || URIUtils::IsBDFile(firstPart))
+      {
+        // A stack of blurays has the streams of its first disc's playlist, and the subtitles the
+        // player loads as it plays that disc
+        CFileItem firstDisc{*pItem};
+        firstDisc.SetDynPath(firstPart);
+        CUtil::GetVideoBasePathAndFileName(firstDisc.GetSubtitleAnchorPath(), subtitleFolder,
+                                           videoName);
+        CDVDFileInfo::AddExternalSubtitles(
+            firstDisc, movieDetails.m_streamDetails,
+            m_listedFolders.contains(subtitleFolder) ? DIR_FLAG_READ_CACHE : DIR_FLAG_DEFAULTS);
+        movieDetails.m_streamDetails = firstDisc.GetVideoInfoTag()->m_streamDetails;
+        CLog::LogF(LOGDEBUG, "Filestream details from the playlists of bluray stack {}",
+                   CURL::GetRedacted(path));
+      }
       else
         CLog::LogF(LOGDEBUG, "Filestream details already present for {}", CURL::GetRedacted(path));
     }
 
-    CLog::Log(LOGDEBUG, "VideoInfoScanner: Adding new item to {}:{}", content,
-              CURL::GetRedacted(path));
-    long lResult = -1;
+    // A measurement that found nothing is stored too, once the file is added, so the sweep
+    // does not measure the file again.
+    std::optional<GEOMETRY::ContentGeometryRecord> unread;
+    if (GEOMETRY::ContentGeometryNonLiveFromSettings() && !movieDetails.HasContentGeometry())
+    {
+      if (const std::optional<GEOMETRY::FileIdentity> identity{
+              GEOMETRY::MeasurableIdentity(*pItem)})
+      {
+        const std::optional<GEOMETRY::ContentGeometryRecord> geometry{
+            GEOMETRY::MeasureContentGeometry(*pItem, *identity, GEOMETRY::SamplingDepth::Normal,
+                                             [this]() { return m_bStop.load(); })};
+
+        if (geometry && geometry->HasReading())
+          movieDetails.m_contentGeometry.Set(*geometry);
+        else if (geometry)
+          unread = *geometry;
+      }
+    }
 
     if (content == ContentType::MOVIES)
     {
@@ -2460,7 +2628,48 @@ CVideoInfoScanner::~CVideoInfoScanner()
       std::string strTrailer = UTILS::FindTrailer(*pItem, videoFolder, &m_regexpCache);
       if (!strTrailer.empty())
         movieDetails.m_strTrailer = strTrailer;
+    }
 
+    KODI::ART::SeasonsArtwork seasonArt;
+    if (content == ContentType::TVSHOWS && pItem->IsFolder() && !libraryImport)
+    {
+      CVideoInfoScannerArt::GetSeasonThumbs(
+          movieDetails, seasonArt, CVideoThumbLoader::GetArtTypes(MEDIA::TYPE::SEASON),
+          useLocal && !pItem->IsPlugin(), useRemoteArt, &m_regexpCache);
+      for (const auto& seasonArtwork : seasonArt | std::views::values)
+        m_art.Cache(seasonArtwork);
+    }
+
+    // A file's date added may be read from the file itself, and a show's from its folders
+    if (!movieDetails.m_dateAdded.IsValid())
+    {
+      if (!pItem->IsFolder())
+        m_database.PrepareDateAdded(path);
+      else if (content == ContentType::TVSHOWS)
+      {
+        std::vector<std::string> showPaths;
+        if (!URIUtils::IsMultiPath(path) || !CMultiPathDirectory::GetPaths(path, showPaths))
+          showPaths.push_back(path);
+        for (const std::string& showPath : showPaths)
+          m_database.PrepareDateAdded(showPath);
+      }
+    }
+
+    CLog::Log(LOGDEBUG, "VideoInfoScanner: Adding new item to {}:{}", content,
+              CURL::GetRedacted(path));
+    long lResult = -1;
+
+    // Written in one transaction, with nothing left to wait on but the database. A caller writing
+    // more with it has its own open.
+    const bool ownTransaction{!m_database.InTransaction()};
+    if (ownTransaction)
+      m_database.BeginTransaction();
+
+    movieDetails.m_parentPathID =
+        m_database.AddPath(URIUtils::GetParentPath(movieDetails.m_basePath));
+
+    if (content == ContentType::MOVIES)
+    {
       // Remove remote set art (if need)
       if (useRemoteArt == CVideoInfoScannerArt::UseRemoteArtWithLocalScraper::NO)
         std::erase_if(art,
@@ -2570,17 +2779,6 @@ CVideoInfoScanner::~CVideoInfoScanner()
         if (!URIUtils::IsMultiPath(path) || !CMultiPathDirectory::GetPaths(path, multipath))
           multipath.push_back(path);
 
-        KODI::ART::SeasonsArtwork seasonArt;
-
-        if (!libraryImport)
-        {
-          CVideoInfoScannerArt::GetSeasonThumbs(
-              movieDetails, seasonArt, CVideoThumbLoader::GetArtTypes(MEDIA::TYPE::SEASON),
-              useLocal && !pItem->IsPlugin(), useRemoteArt, &m_regexpCache);
-          for (const auto& seasonArtwork : seasonArt | std::views::values)
-            m_art.Cache(seasonArtwork);
-        }
-
         lResult = m_database.SetDetailsForTvShow(multipath, movieDetails, art, seasonArt);
         movieDetails.m_iDbId = lResult;
         movieDetails.SetMediaType(MEDIA::TYPE::TV_SHOW);
@@ -2595,7 +2793,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
         movieDetails.m_iDbId = lResult;
         movieDetails.SetMediaType(MEDIA::TYPE::EPISODE);
         movieDetails.m_strShowTitle = showInfo ? showInfo->m_strTitle : "";
-        if (movieDetails.m_EpBookmark.timeInSeconds > 0)
+        if (movieDetails.HasEpisodeBookmark())
         {
           movieDetails.m_strFileNameAndPath = path;
           movieDetails.m_EpBookmark.seasonNumber = movieDetails.m_iSeason;
@@ -2622,6 +2820,25 @@ CVideoInfoScanner::~CVideoInfoScanner()
         m_database.AddBookMarkToFile(path, movieDetails.GetResumePoint(), CBookmark::RESUME);
     }
 
+    if (unread && lResult > -1)
+      m_database.SetContentGeometry(m_database.GetFileId(*pItem), *unread);
+
+    // An episode added without its details leaves no episode behind, and a video whose transaction
+    // couldn't be committed isn't added
+    if (ownTransaction)
+    {
+      if (lResult < 0)
+        m_database.RollbackTransaction();
+      else if (!m_database.CommitTransaction())
+      {
+        if (m_database.InTransaction())
+          m_database.RollbackTransaction();
+        lResult = -1;
+        movieDetails.m_iDbId = -1;
+      }
+    }
+    m_database.ForgetPreparedDatesAdded();
+
     m_database.Close();
 
     if (lResult > -1)
@@ -2634,15 +2851,16 @@ CVideoInfoScanner::~CVideoInfoScanner()
       else if (content == ContentType::MUSICVIDEOS)
         type = ScanSummary::Type::MUSIC_VIDEO;
       m_summary.added.push_back({type, path, strTitle});
-    }
 
-    CFileItemPtr itemCopy = std::make_shared<CFileItem>(*pItem);
-    CVariant data;
-    data["added"] = true;
-    if (m_bRunning)
-      data["transaction"] = true;
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnUpdate",
-                                                       itemCopy, data);
+      // Announce() copies the item before it returns, so it is lent here rather than copied twice
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Update{
+              .type = movieDetails.GetMediaType(),
+              .id = movieDetails.m_iDbId,
+              .item = std::shared_ptr<const CFileItem>(pItem, [](const CFileItem*) {}),
+              .transaction = m_bRunning,
+              .added = true}});
+    }
     return lResult;
   }
 
@@ -2710,6 +2928,15 @@ CVideoInfoScanner::~CVideoInfoScanner()
     return CDirectory::Exists(path) ? path : "";
   }
 
+  void CVideoInfoScanner::NoteListed(const CFileItemList& items)
+  {
+    for (const auto& item : items)
+    {
+      if (!item->IsFolder())
+        m_listedFolders.insert(URIUtils::GetDirectory(item->GetPath()));
+    }
+  }
+
   CInfoScanner::InfoRet CVideoInfoScanner::OnProcessSeriesFolder(
       EPISODELIST& files,
       const ADDON::ScraperPtr& scraper,
@@ -2766,12 +2993,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
         continue;
       }
 
-      CFileItem item;
-      if (file->item)
-        item = *file->item;
-      else
+      CFileItem item{file->item ? *file->item : CFileItem{file->strPath, ""}};
+      if (!file->item)
       {
-        item.SetPath(file->strPath);
         item.GetVideoInfoTag()->m_iSeason = file->iSeason;
         item.GetVideoInfoTag()->m_iEpisode = file->iEpisode;
       }
@@ -2812,7 +3036,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
       if (!hasEpisodeGuide)
       {
         // fetch episode guide
-        if (!showInfo.m_strEpisodeGuide.empty() && scraper->ID() != "metadata.local")
+        if (!showInfo.m_strEpisodeGuide.empty() && !scraper->IsLocalInformationOnly())
         {
           CScraperUrl url;
           url.ParseAndAppendUrlsFromEpisodeGuide(showInfo.m_strEpisodeGuide);
@@ -2823,8 +3047,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
             pDlgProgress->Progress();
           }
 
-          CVideoInfoDownloader imdb(scraper);
-          if (!imdb.GetEpisodeList(url, episodes))
+          episodes = scraper->GetEpisodeList(url);
+          if (episodes.empty())
           {
             CLog::Log(LOGWARNING, "VideoInfoScanner: Unable to fetch the episode guide of '{}'",
                       showInfo.m_strTitle);
@@ -2878,12 +3102,6 @@ CVideoInfoScanner::~CVideoInfoScanner()
           matches.push_back(*guide);
           continue;
         }
-        if (!guide->cScraperUrl.GetTitle().empty() &&
-            StringUtils::EqualsNoCase(guide->cScraperUrl.GetTitle(), file->strTitle))
-        {
-          bFound = true;
-          break;
-        }
         if (!guide->strTitle.empty() && StringUtils::EqualsNoCase(guide->strTitle, file->strTitle))
         {
           bFound = true;
@@ -2921,13 +3139,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
           std::vector<std::string> titles;
           for (guide = candidates->begin(); guide != candidates->end(); ++guide)
           {
-            auto title = guide->cScraperUrl.GetTitle();
-            if (title.empty())
-            {
-              title = guide->strTitle;
-            }
+            std::string title{guide->strTitle};
             StringUtils::ToLower(title);
-            guide->cScraperUrl.SetTitle(title);
             titles.push_back(title);
           }
 
@@ -2950,11 +3163,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
       if (bFound)
       {
-        CVideoInfoDownloader imdb(scraper);
-        CFileItem scraperItem;
-        scraperItem.SetPath(file->strPath);
-        if (!imdb.GetEpisodeDetails(guide->cScraperUrl, *scraperItem.GetVideoInfoTag(),
-                                    pDlgProgress))
+        CFileItem scraperItem{file->strPath, ""};
+        if (!scraper->GetVideoDetails({}, guide->cScraperUrl, false /*fMovie*/,
+                                      *scraperItem.GetVideoInfoTag()))
         {
           CLog::Log(LOGWARNING, "VideoInfoScanner: Unable to fetch the details of episode {}",
                     CURL::GetRedacted(file->strPath));
@@ -3008,8 +3219,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
     if (m_handle && !url.GetTitle().empty())
       m_handle->SetText(url.GetTitle());
 
-    CVideoInfoDownloader imdb(scraper);
-    bool ret = imdb.GetDetails(uniqueIDs, url, movieDetails, pDialog);
+    bool ret = scraper->GetVideoDetails(uniqueIDs, url, true /*fMovie*/, movieDetails);
 
     if (ret)
     {
@@ -3106,16 +3316,15 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
   bool CVideoInfoScanner::DownloadFailed(CGUIDialogProgress* pDialog)
   {
-    if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors)
+    // A scan in the background carries on without asking: the failure is counted, has its entry in
+    // the event log and its place in the notification at the end, and its folder is looked up again
+    // by the next scan
+    if (!pDialog ||
+        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors)
       return true;
 
-    if (pDialog)
-    {
-      HELPERS::ShowOKDialogText(CVariant{20448}, CVariant{20449});
-      return false;
-    }
-    return HELPERS::ShowYesNoDialogText(CVariant{20448}, CVariant{20450}) ==
-           DialogResponse::CHOICE_YES;
+    HELPERS::ShowOKDialogText(CVariant{20448}, CVariant{20449});
+    return false;
   }
 
   bool CVideoInfoScanner::ProgressCancelled(CGUIDialogProgress* progress, int heading, const std::string &line1)
@@ -3132,21 +3341,23 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
   int CVideoInfoScanner::FindVideo(const std::string &title, int year, const ScraperPtr &scraper, CScraperUrl &url, CGUIDialogProgress *progress)
   {
-    MOVIELIST movielist;
-    CVideoInfoDownloader imdb(scraper);
-    int returncode = imdb.FindMovie(title, year, movielist, progress);
-    // An error the scraper reported ends an interactive lookup, but a scan only stops for it when
-    // the user chooses to - as it does for any other failed lookup
-    if (returncode <= 0 && (m_bStop || (returncode < 0 && progress) || !DownloadFailed(progress)))
-    { // scraper reported an error, or we had an error and user wants to cancel the scan
-      m_bStop = true;
-      return -1; // cancelled
-    }
-    if (returncode <= 0)
-      ++m_failedLookups; // carried on past a search that failed, rather than one that found nothing
-    if (returncode > 0 && !movielist.empty())
+    std::vector<CScraperUrl> found;
+    try
     {
-      url = movielist[0];
+      found = scraper->FindMovie(title, year);
+    }
+    catch (const CScraperError&)
+    {
+      if (m_bStop || !DownloadFailed(progress))
+      { // the user wants to cancel the scan
+        m_bStop = true;
+        return -1; // cancelled
+      }
+      ++m_failedLookups; // carried on past a search that failed, rather than one that found nothing
+    }
+    if (!found.empty())
+    {
+      url = found[0];
       return 1;  // found a movie
     }
     return 0;    // didn't find anything
@@ -3344,12 +3555,16 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
     if (auto* eventLog{CServiceBroker::GetEventLog()}; eventLog)
     {
-      eventLog->Add(std::make_shared<CNotificationEvent>(
-          24145,
-          StringUtils::Format(
-              CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24190), added.size(),
-              existing.size(), unchangedDirectories, notFound.size(), failed.size()),
-          notFound.empty() && failed.empty() ? EventLevel::Basic : EventLevel::Warning));
+      // Shown when a lookup failed, as a scan in the background no longer asks about each failure
+      eventLog->Add(
+          std::make_shared<CNotificationEvent>(
+              24145,
+              StringUtils::Format(
+                  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24190),
+                  added.size(), existing.size(), unchangedDirectories, notFound.size(),
+                  failed.size()),
+              notFound.empty() && failed.empty() ? EventLevel::Basic : EventLevel::Warning),
+          !failed.empty(), false);
     }
   }
 

@@ -106,10 +106,14 @@ public:
   *   \param[in] strMovie The full path of the video file.
   *   \param[out] vecSubtitles The full paths of the subtitle files found.
   *   \param[in] tag The video's info, if any, so an episode's own subtitles are found
+  *   \param[in] listingFlags added to the flags the video's folder is listed with, eg.
+  *   DIR_FLAG_READ_CACHE by a scan that has just listed it. The folders of subtitles in it, archives
+  *   and the custom folder are listed as without them.
   */
   static void ScanForExternalSubtitles(const std::string& strMovie,
                                        std::vector<std::string>& vecSubtitles,
-                                       const CVideoInfoTag* tag = nullptr);
+                                       const CVideoInfoTag* tag = nullptr,
+                                       int listingFlags = 0);
 
   /** \brief Retrieves stream info of external associated files, e.g., subtitles, for a given video.
   *   \param[in] videoPath The full path of the video file.
@@ -184,9 +188,19 @@ public:
   static std::string VideoPlaylistsLocation();
   static std::string GamePlaylistsLocation();
 
+  //! \brief The folders under the playlists path that hold music, video and mixed playlists.
+  static constexpr char MUSIC_PLAYLISTS_FOLDER[] = "music";
+  static constexpr char VIDEO_PLAYLISTS_FOLDER[] = "video";
+  static constexpr char MIXED_PLAYLISTS_FOLDER[] = "mixed";
+  static constexpr char GAME_PLAYLISTS_FOLDER[] = "games";
+
   //! \brief The path listing the playlists of \p section: special://musicplaylists/ or
   //! special://videoplaylists/. Empty for a section without playlists of its own.
   static std::string PlaylistsPathOf(KODI::MEDIA::MediaSection section);
+
+  //! \brief Whether \p path lists the playlists of \p section, as its special:// path or the
+  //! location that path resolves to.
+  static bool IsPlaylistsPath(const std::string& path, KODI::MEDIA::MediaSection section);
 
   //! \brief Whether \p path lies in the playlists folder of \p section, under its special:// path or
   //! the folders that path resolves to, wherever the user keeps playlists.
@@ -332,7 +346,8 @@ protected:
   static void GetItemsToScan(const std::string& videoPath,
                              const std::string& item_exts,
                              const std::vector<std::string>& sub_dirs,
-                             CFileItemList& items);
+                             CFileItemList& items,
+                             int listingFlags = 0);
 
   /** \brief Searches for associated files of a given video.
     *   \param[in]  videoName The name of the video file.

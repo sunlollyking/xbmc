@@ -23,6 +23,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "guilib/DispResource.h"
 #include "language/LanguageTag.h"
+#include "media/MediaStreams.h"
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 
@@ -62,6 +63,8 @@ struct SPlayerState
     cache_level = 0.0;
     cache_offset = 0.0;
     cache_time = 0.0;
+    waitingForAudio = false;
+    waitingForAudioRemaining = 0.0;
     lastSeek = 0;
     streamsReady = false;
   }
@@ -102,11 +105,15 @@ struct SPlayerState
   double cache_level; // current cache level
   double cache_offset; // percentage of file ahead of current position
   double cache_time; // estimated playback time of current cached bytes
+
+  bool waitingForAudio; // held for an audio format change to settle downstream
+  double waitingForAudioRemaining; // fraction of that hold still to run
 };
 
 class CDVDInputStream;
 
 class CDVDDemux;
+class CDemuxStream;
 class CDemuxStreamVideo;
 class CDemuxStreamAudio;
 class CStreamInfo;
@@ -220,6 +227,7 @@ struct SelectionStream
   CRect VideoRect;
   std::string stereo_mode;
   float aspect_ratio = 0.0f;
+  int orientation = 0;
   StreamHdrType hdrType = StreamHdrType::HDR_TYPE_NONE;
   AVDOVIDecoderConfigurationRecord dovi{};
   uint32_t fpsScale{0};
@@ -238,6 +246,12 @@ public:
 
   int TypeIndexOf(StreamType type, int source, int64_t demuxerId, int id) const;
   int CountTypeOfSource(StreamType type, StreamSource source) const;
+  /*!
+   * \brief Whether the streams of \p type from \p source are \p streams, compared by id
+   */
+  bool Matches(StreamType type,
+               StreamSource source,
+               const std::vector<CDemuxStream*>& streams) const;
   int CountType(StreamType type) const;
   SelectionStream& Get(StreamType type, int index);
   const SelectionStream& Get(StreamType type, int index) const;
@@ -382,7 +396,7 @@ public:
   void Render(bool clear, uint32_t alpha = 255, bool gui = true) override;
   bool CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result) override;
   void FlushRenderer() override;
-  void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) override;
+  void SetRenderViewMode(int mode, float par, float shift, bool stretch) override;
   float GetRenderAspectRatio() const override;
   void GetRects(CRect& source, CRect& dest, CRect& view) const override;
   unsigned int GetOrientation() const override;
@@ -400,8 +414,24 @@ public:
   void OnLostDisplay() override;
   void OnResetDisplay() override;
 
+  /*!
+   \brief Hold presentation while a passthrough format change settles downstream
+
+   Opening a passthrough stream re-trains the HDMI link. On a chain with a matrix
+   or an AV processor in it the picture and sound can take many seconds to return,
+   and playback runs on regardless — the opening of the film is neither seen nor
+   heard. This is the audio-side counterpart of videoscreen.delayrefreshchange,
+   which only ever arms on a display mode change.
+   */
+  void HoldForAudioFormatChange();
+  void ReleaseAudioFormatHold();
+  bool HasPendingPlaybackRequest();
+  void NotifyAudioChainReady() override;
+
   bool IsCaching() const override;
   int GetCacheLevel() const override;
+  bool IsWaitingForAudio() const override;
+  int GetWaitingForAudioRemaining() const override;
 
   int OnDiscNavResult(void* pData, int iMessage) override;
   void GetVideoResolution(unsigned int &width, unsigned int &height) override;
@@ -418,7 +448,7 @@ protected:
   void OnExit() override;
   void Process() override;
   void VideoParamsChange() override;
-  void GetDebugInfo(std::string &audio, std::string &video, std::string &general) override;
+  void GetDebugInfo(DEBUG_INFO_PLAYER& info) override;
   void UpdateClockSync(bool enabled) override;
   void UpdateRenderInfo(CRenderInfo &info) override;
   void UpdateRenderBuffers(int queued, int discard, int free) override;
@@ -428,7 +458,27 @@ protected:
   virtual void CreatePlayers();
   void DestroyPlayers();
 
-  void Prepare();
+  virtual void Prepare();
+  //! \brief Why presentation is suspended. While any is held, audio, video and the clock pause.
+  enum class SuspendReason : unsigned
+  {
+    DISPLAY_LOST = 1U << 0,
+    AUDIO_FORMAT_CHANGE = 1U << 1,
+  };
+
+  /*!
+   * \brief Hold a reason to suspend presentation, pausing it if no other is held.
+   * \return false when the reason was already held.
+   */
+  bool SuspendPresentation(SuspendReason reason);
+  /*!
+   * \brief Drop a reason to suspend presentation, resuming it if no other is held.
+   * \return false when the reason was not held.
+   */
+  bool ResumePresentation(SuspendReason reason);
+  bool IsPresentationSuspended(SuspendReason reason) const;
+  //! \brief Pause a stream player just opened if presentation is suspended, or start it.
+  void SendPresentationState(IDVDStreamPlayer& player);
   void ForgetSubtitleSelection();
   bool ShouldDeferSync(bool ready, std::chrono::steady_clock::time_point now);
   bool ShouldWaitForSync(std::chrono::steady_clock::time_point now);
@@ -440,11 +490,17 @@ protected:
   bool OpenRadioRDSStream(CDVDStreamInfo& hint);
   bool OpenAudioID3Stream(CDVDStreamInfo& hint);
 
-  /** \brief Switches forced subtitles to forced subtitles matching the language of the current audio track.
+  /*! \brief Switches forced subtitles to forced subtitles matching the language of the current audio track.
   *          If these are not available, subtitles are disabled.
   */
   void AdaptForcedSubtitles();
   bool CloseStream(CCurrentStream& current, bool bWaitForBuffers);
+
+  /** @brief Close the audio and video stream players before their shared resources are released. */
+  virtual void CloseStreamPlayers(bool waitForBuffers);
+
+  /** @brief Called before changing the selected audio or video stream. */
+  virtual void OnStreamChange() {}
 
   bool CheckIsCurrent(const CCurrentStream& current, CDemuxStream* stream, DemuxPacket* pkg);
   bool IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet);
@@ -474,12 +530,14 @@ protected:
     FLAG_STATUS_CHANGE = 0x0001,
     FLAG_STREAMINFO_CHANGE = 0x0002,
   };
+  KODI::MEDIA::Streams AnnouncedStreams() const;
   void NotifySubtitleUpdate(int flags);
   void NotifyAudioUpdate();
   void NotifyVideoUpdate();
 
-  /**
-   * one of the DVD_PLAYSPEED defines
+  /*!
+   * \brief Set the play speed.
+   * \param iSpeed One of the DVD_PLAYSPEED values.
    */
   void SetPlaySpeed(int iSpeed);
 
@@ -497,9 +555,20 @@ protected:
   double GetQueueTime();
   CacheInfo GetCachingTimes();
 
-  void FlushBuffers(double pts, bool accurate, bool sync);
+  void FlushBuffers(double pts,
+                    bool accurate,
+                    bool sync,
+                    std::optional<double> seekPts = std::nullopt);
+  void SeekBuffers(double pts, bool accurate, bool sync);
 
-  void HandleMessages();
+  /** @brief Reset the audio/video players, optionally seeking to a target in DVD_TIME_BASE units. */
+  virtual void FlushStreamPlayers(bool sync, std::optional<double> seekPts);
+
+  /** @brief Seek the demuxer in milliseconds, allowing backends to request decoding preroll. */
+  virtual bool SeekDemuxer(double time, bool backwards, double* startpts);
+
+  /** @brief Process queued player commands, including commands enqueued by their handlers. */
+  virtual void HandleMessages();
   void HandlePlaySpeed();
   bool IsInMenuInternal() const;
   void SynchronizeDemuxer();
@@ -542,6 +611,13 @@ protected:
   void UpdateContentState();
 
   void UpdateFileItemStreamDetails(CFileItem& item, UpdateStreamDetails update);
+  /*!
+   * \brief Turns the closing \p item into what is saved for it, for a disc played through its menu
+   * the main title played.
+   * \return false for a Blu-ray closed in its menu before a title played, as no settings belong to
+   * what it would have played
+   */
+  bool UpdateClosingItem(CFileItem& item, bool& closed);
   void SaveInputStreamState();
   int GetPreviousChapter();
   std::optional<std::chrono::milliseconds> GetChapterPosMs(int chapterIdx = -1) const;
@@ -603,6 +679,14 @@ protected:
 
   ECacheState  m_caching;
   XbmcThreads::EndTime<> m_cachingTimer;
+
+  //! SuspendReason bits. Changed under m_suspendSection, from the player and windowing threads.
+  std::atomic<unsigned> m_suspendReasons{0};
+  CCriticalSection m_suspendSection;
+  XbmcThreads::EndTime<> m_audioFormatHoldTimer;
+  //! Set by a display reset during the hold; the player thread owns the timer.
+  std::atomic<bool> m_audioFormatHoldRestart{false};
+  std::atomic<bool> m_audioChainReady{false};
 
   std::unique_ptr<CProcessInfo> m_processInfo;
 
@@ -711,8 +795,6 @@ protected:
   bool m_HasAudio;
 
   bool m_updateStreamDetails{false};
-
-  std::atomic<bool> m_displayLost;
 
   double m_messageQueueTimeSize{0.0};
 };

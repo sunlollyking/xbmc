@@ -99,6 +99,9 @@ public:
 
   static CThread* GetCurrentThread();
 
+  //! Set once another thread is blocked in StopThread() waiting for this one
+  CEvent& GetStopWaitEvent() { return m_StopWaitEvent; }
+
   virtual void OnException(){} // signal termination handler
 
 protected:
@@ -107,6 +110,9 @@ protected:
   virtual void Process();
 
   std::atomic<bool> m_bStop;
+
+  //! Set by StopThread(), i.e. once the owner may be blocked waiting for this thread
+  CEvent& GetStopEvent() { return m_StopEvent; }
 
   enum WaitResponse { WAIT_INTERRUPTED = -1, WAIT_SIGNALED = 0, WAIT_TIMEDOUT = 1 };
 
@@ -131,6 +137,7 @@ private:
 
   bool m_bAutoDelete = false;
   CEvent m_StopEvent;
+  CEvent m_StopWaitEvent{true};
   CEvent m_StartEvent;
   CCriticalSection m_CriticalSection;
   IRunnable* m_pRunnable;

@@ -26,8 +26,7 @@ std::shared_ptr<CFileItem> Game(const std::string& title,
                                 int idSeries = -1,
                                 const std::string& series = "")
 {
-  auto item = std::make_shared<CFileItem>(title);
-  item->SetPath("/games/" + title + ".zip");
+  auto item = std::make_shared<CFileItem>("/games/" + title + ".zip", title);
   CGameInfoTag* tag = item->GetGameInfoTag();
   tag->SetTitle(title);
   tag->SetYear(year);

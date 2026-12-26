@@ -20,6 +20,19 @@ if(TARGET ${APP_NAME_LC}::VAAPI)
   endif()
 endif()
 
+if(TARGET ${APP_NAME_LC}::NVDEC)
+  list(APPEND SOURCES NVDECTextures.cpp)
+  list(APPEND HEADERS NVDECTextures.h)
+  if(TARGET ${APP_NAME_LC}::OpenGl)
+    list(APPEND SOURCES RendererNVDECGL.cpp)
+    list(APPEND HEADERS RendererNVDECGL.h)
+  endif()
+  if(TARGET ${APP_NAME_LC}::OpenGLES)
+    list(APPEND SOURCES RendererNVDECGLES.cpp)
+    list(APPEND HEADERS RendererNVDECGLES.h)
+  endif()
+endif()
+
 if(TARGET ${APP_NAME_LC}::VDPAU)
   list(APPEND SOURCES RendererVDPAU.cpp
                       VdpauGL.cpp)
@@ -53,8 +66,10 @@ if(CORE_SYSTEM_NAME STREQUAL android)
 endif()
 
 if(CORE_SYSTEM_NAME STREQUAL wasm)
-  list(APPEND SOURCES RendererWebCodecs.cpp)
-  list(APPEND HEADERS RendererWebCodecs.h)
+  list(APPEND SOURCES RendererWasmMedia.cpp
+                      RendererWebCodecs.cpp)
+  list(APPEND HEADERS RendererWasmMedia.h
+                      RendererWebCodecs.h)
 endif()
 
 if("gbm" IN_LIST CORE_PLATFORM_NAME_LC OR "wayland" IN_LIST CORE_PLATFORM_NAME_LC)

@@ -428,7 +428,6 @@ bool CGameUtils::ChooseAndSetDefaultGameClient(const CFileItem& item)
   {
     CFileItemPtr noneItem = std::make_shared<CFileItem>(
         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(231)); // "None"
-    noneItem->SetPath("");
     items.Add(std::move(noneItem));
   }
 
@@ -592,12 +591,12 @@ void CGameUtils::OpenInsideArchive(CFileItem& item, const std::string& gameClien
 
   // An archive holding a single game is that game, as it is when browsing
   std::string gamePath;
-  const std::unique_ptr<XFILE::IFileDirectory> directory{
-      XFILE::CFileDirectoryFactory::Create(CURL{archivePath}, &contents)};
+  const auto [directory, folderItem]{
+      XFILE::CFileDirectoryFactory::Create(CURL{archivePath}, contents)};
   if (directory)
   {
     CFileItemList files;
-    if (!directory->GetDirectory(contents.GetURL(), files))
+    if (!directory->GetDirectory(folderItem ? folderItem->GetURL() : contents.GetURL(), files))
       return;
 
     std::vector<std::string> games;
@@ -869,6 +868,14 @@ std::set<std::string> CGameUtils::GetGameExtensions()
   extensions.erase("/");
 
   return extensions;
+}
+
+std::string CGameUtils::GetBezel(const CFileItem& item)
+{
+  std::string bezel = item.GetArt("bezel");
+  if (bezel.empty())
+    bezel = item.FindLocalArt("bezel.png", true);
+  return bezel;
 }
 
 std::string CGameUtils::GetGameFolder(const std::string& gamePath)

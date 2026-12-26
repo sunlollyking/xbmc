@@ -184,8 +184,7 @@ bool CGameDatabaseDirectory::GetDirectory(const CURL& url, CFileItemList& items)
 
       if (!dbUrl.HasPlatform())
       {
-        const auto item = std::make_shared<CFileItem>(Localize(35520));
-        item->SetPath(base + "platforms/");
+        const auto item = std::make_shared<CFileItem>(base + "platforms/", Localize(35520));
         item->SetFolder(true);
         SetGlyph(*item, "platforms");
         items.Add(item);
@@ -193,8 +192,7 @@ bool CGameDatabaseDirectory::GetDirectory(const CURL& url, CFileItemList& items)
 
       for (const auto& [segment, label, description] : overviewChildren)
       {
-        const auto item = std::make_shared<CFileItem>(Localize(label));
-        item->SetPath(base + std::string(segment) + "/");
+        const auto item = std::make_shared<CFileItem>(base + std::string(segment) + "/", Localize(label));
         item->SetFolder(true);
         // A line on what is down there. Several of these are not obvious from
         // the name alone -- what counts as a hack, or as needing attention.
@@ -211,8 +209,7 @@ bool CGameDatabaseDirectory::GetDirectory(const CURL& url, CFileItemList& items)
       if (!dbUrl.HasPlatform())
       {
         // The saved lists live in the profile, not in the library
-        const auto playlists = std::make_shared<CFileItem>(Localize(136));
-        playlists->SetPath("special://gameplaylists/");
+        const auto playlists = std::make_shared<CFileItem>("special://gameplaylists/", Localize(136));
         playlists->SetFolder(true);
         SetGlyph(*playlists, "playlists");
         items.Add(playlists);
@@ -279,8 +276,7 @@ bool CGameDatabaseDirectory::GetDirectory(const CURL& url, CFileItemList& items)
         if (type == "thumb" || type == "poster" || type == "icon")
           continue;
 
-        auto item = std::make_shared<CFileItem>(ArtLabel(type));
-        item->SetPath(url);
+        auto item = std::make_shared<CFileItem>(url, ArtLabel(type));
         item->SetArt("thumb", url);
         // Catalogues serve pictures from endpoints that carry no file
         // extension, and the picture window decides what a file is by its

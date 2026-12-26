@@ -22,7 +22,7 @@
 #include "filesystem/BlurayCallback.h"
 #include "filesystem/Directory.h"
 #include "filesystem/DirectoryFactory.h"
-#include "language/LangInfo.h"
+#include "language/Language.h"
 #if defined(HAS_UDFREAD)
 #include "filesystem/UDFContext.h"
 #endif
@@ -52,7 +52,6 @@
 #include <fmt/ranges.h>
 #include <libbluray/bluray-version.h>
 #include <libbluray/bluray.h>
-#include <libbluray/log_control.h>
 
 using namespace std::chrono_literals;
 
@@ -99,9 +98,9 @@ std::string GetCachePath(const CURL& url, const std::string& realPath)
 //! while its index or image is unchanged
 void CheckCachedDisc(const std::string& cachePath, const std::string& discFile)
 {
-  if (struct __stat64 st{}; CFile::Stat(discFile, &st) == 0)
-    CServiceBroker::GetBlurayDiscCache()->CheckDisc(cachePath,
-                                                    fmt::format("{}:{}", st.st_mtime, st.st_size));
+  const std::string fingerprint{CBlurayDiscCache::GetFingerprint(discFile)};
+  if (!fingerprint.empty())
+    CServiceBroker::GetBlurayDiscCache()->CheckDisc(cachePath, fingerprint);
 }
 
 bool GetPlaylistInfoFromCache(const CURL& url,
@@ -155,15 +154,16 @@ bool GetPlaylistInfoFromDisc(const CURL& url,
   {
     const std::string path{GetCachePath(url, realPath)};
 
-    // Check cache
-    if (!CServiceBroker::GetBlurayDiscCache()->GetPlaylistStreamInfo(path, playlist, streams))
+    // Read once for each clip, as the playlists of a disc's extras often play parts of one
+    const std::string clipFiles{GetStreamClipFiles(bpi)};
+    if (!CServiceBroker::GetBlurayDiscCache()->GetClipStreamInfo(path, clipFiles, streams))
     {
       // Retrieve from disc
       if (!CM2TSParser::GetStreams(url, bpi, streams))
         return false;
 
       // Cache and return
-      CServiceBroker::GetBlurayDiscCache()->SetPlaylistStreamInfo(path, playlist, streams);
+      CServiceBroker::GetBlurayDiscCache()->SetClipStreamInfo(path, clipFiles, streams);
     }
   }
 
@@ -243,6 +243,7 @@ void RemoveDuplicatePlaylists(std::vector<PlaylistInformation>& playlists)
       if (playlists[i].duration == playlists[j].duration &&
           playlists[i].audioStreams == playlists[j].audioStreams &&
           playlists[i].pgStreams == playlists[j].pgStreams &&
+          playlists[i].presentedStreams == playlists[j].presentedStreams &&
           playlists[i].chapters == playlists[j].chapters &&
           playlists[i].clips == playlists[j].clips)
       {
@@ -265,25 +266,7 @@ bool SetStreamDetails(const CURL& url,
                                clipCache))
     return false;
 
-  // Video stream (first one only)
-  CVideoInfoTag* info{item.GetVideoInfoTag()};
-  if (!title.videoStreams.empty())
-    info->m_streamDetails.SetStreams(title.videoStreams[0],
-                                     static_cast<int>(title.duration.count() / 1000),
-                                     AudioStreamInfo{}, SubtitleStreamInfo{}, CStreamDetail::MEDIA);
-  else
-    info->m_streamDetails.SetStreams(VideoStreamInfo{}, 0, AudioStreamInfo{}, SubtitleStreamInfo{},
-                                     CStreamDetail::MEDIA);
-
-  // Audio streams
-  for (const auto& audio : title.audioStreams)
-    info->m_streamDetails.AddStream(new CStreamDetailAudio(audio, CStreamDetail::MEDIA));
-
-  // Subtitles
-  for (const auto& subtitle : title.pgStreams)
-    info->m_streamDetails.AddStream(new CStreamDetailSubtitle(subtitle, CStreamDetail::MEDIA));
-
-  info->m_streamDetails.DetermineBestStreams();
+  CStreamParser::SetStreamDetails(title, item.GetVideoInfoTag()->m_streamDetails);
   return true;
 }
 
@@ -403,7 +386,7 @@ void AddPlaylists(const CURL& url,
 template<typename Streams>
 std::string LanguagesOf(const Streams& streams)
 {
-  const auto language = [](const auto& stream) { return stream.language.AsBcp47(); };
+  const auto language = [](const auto& stream) { return stream.language.ToString(); };
   return fmt::format("{}", fmt::join(streams | std::views::transform(language), ","));
 }
 } // namespace
@@ -547,17 +530,19 @@ bool CBlurayDirectory::GetPlaylistsInformation(const CURL& url,
 
       ProcessPlaylist(playlists, titleInfo, clips);
 
-      CLog::LogF(LOGDEBUG, "Playlist {}, Duration {}, Langs {}, Subs {}, Clips {} ", playlist,
-                 title->GetVideoInfoTag()->GetDuration(), titleInfo.languages,
-                 LanguagesOf(titleInfo.pgStreams), fmt::join(titleInfo.clips, ","));
+      CLog::LogF(LOGDEBUG,
+                 "Playlist {}, Duration {}, Langs {}, Subs {}, Clips {}, Continuous joins {}",
+                 playlist, title->GetVideoInfoTag()->GetDuration(), titleInfo.languages,
+                 LanguagesOf(titleInfo.pgStreams), fmt::join(titleInfo.clips, ","),
+                 titleInfo.continuousJoins);
     }
 
     // List clip info (automatically sorted as map)
     for (const auto& c : clips)
     {
       const auto& [clip, clipInformation] = c;
-      CLog::LogF(LOGDEBUG, "Clip {:d} duration {:d} - playlists {}", clip,
-                 clipInformation.duration.count() / 1000,
+      CLog::LogF(LOGDEBUG, "Clip {:d} duration {:.3f} - playlists {}", clip,
+                 std::chrono::duration<double>(clipInformation.duration).count(),
                  fmt::join(clipInformation.playlists, ","));
     }
 
@@ -970,7 +955,7 @@ bool CBlurayDirectory::GetDirectory(const CURL& url, CFileItemList& items)
   // (so properly recognised in cache as bluray:// files for CFile:Exists() etc..)
   CURL url3{m_url};
   const std::string baseFileName{url3.GetFileName()};
-  for (const auto& item : items)
+  for (auto& item : items)
   {
     std::string path{item->GetPath()};
     URIUtils::RemoveSlashAtEnd(path);
@@ -980,12 +965,11 @@ bool CBlurayDirectory::GetDirectory(const CURL& url, CFileItemList& items)
       URIUtils::AddSlashAtEnd(fileName);
 
     url3.SetFileName(URIUtils::AddFileToFolder(baseFileName, fileName));
-    item->SetPath(url3.Get());
+    item = std::make_shared<CFileItem>(*item, url3.Get());
   }
 
   url3.SetFileName("menu");
-  const std::shared_ptr<CFileItem> item{std::make_shared<CFileItem>()};
-  item->SetPath(url3.Get());
+  const std::shared_ptr<CFileItem> item{std::make_shared<CFileItem>(url3.Get(), "")};
   items.Add(item);
 
   return true;
@@ -999,7 +983,7 @@ void CBlurayDirectory::SetRealPath(const std::string& root)
     m_realPath = fileHandler->ResolveMountPoint(root);
 
 #if defined(HAS_UDFREAD)
-  m_udfMount.emplace(root);
+  m_udfKeep.emplace(root);
 #endif
 }
 
@@ -1014,10 +998,7 @@ bool CBlurayDirectory::EnsureBlurayOpen()
     return false;
   }
 
-  bd_set_debug_handler(CBlurayCallback::bluray_logger);
-  bd_set_debug_mask(DBG_CRIT | DBG_BLURAY | DBG_NAV);
-
-  m_bd = bd_init();
+  m_bd = CBlurayCallback::Init();
 
   if (!m_bd)
   {
@@ -1025,15 +1006,19 @@ bool CBlurayDirectory::EnsureBlurayOpen()
     return false;
   }
 
-  const std::string menuLang{g_langInfo.GetDVDMenuLanguage().AsIso6392T()};
+  const std::string menuLang{KODI::LANGUAGE::CLanguage::GetInstance().UI().AsIso6392T()};
   bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_MENU_LANG, menuLang.c_str());
 
+  std::unique_lock opening(CBlurayCallback::OpenLock());
   if (!bd_open_files(m_bd, &m_realPath, CBlurayCallback::dir_open, CBlurayCallback::file_open))
   {
+    opening.unlock();
     CLog::LogF(LOGERROR, "Failed to open {}", CURL::GetRedacted(m_realPath));
     Dispose();
     return false;
   }
+  // A disc without an index has its metadata parsed by the first title info otherwise
+  bd_get_meta(m_bd);
   m_blurayInitialized = true;
 
   return true;

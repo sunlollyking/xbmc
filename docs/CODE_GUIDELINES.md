@@ -77,7 +77,7 @@ Conventions can be bent or broken in the interest of making code more readable a
 
 ## 2. Language standard
 
-We currently target the C++20 language standard. Do use C++20 features when possible (and supported by all target platforms). Do not use C++23 features.
+We currently target the C++23 language standard. Do use C++23 features when possible (and supported by all target platforms). Do not use C++26 features.
 
 **[back to top](#table-of-contents)**
 
@@ -677,7 +677,7 @@ int Frobnicate(int param);
 
 Use the provided logging function `CLog::Log`. Do not log to standard output or standard error using e.g. `printf` or `std::cout`.
 
-The `Log` function uses the [fmt library](http://fmtlib.net/) for formatting log messages. Basically, you can use `{}` as placeholder for anything and list the parameters to insert after the message similarly to `printf`. See [here](http://fmtlib.net/latest/syntax.html) for the detailed syntax and below for an example.
+The `Log` function uses the [fmt library](https://fmt.dev/) for formatting log messages. Basically, you can use `{}` as placeholder for anything and list the parameters to insert after the message similarly to `printf`. See [here](https://fmt.dev/latest/syntax/) for the detailed syntax and below for an example.
 
 ✅ Good:
 ```cpp

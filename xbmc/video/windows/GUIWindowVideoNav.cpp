@@ -55,7 +55,9 @@
 #include "video/VideoDbUrl.h"
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoScanner.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoLibraryQueue.h"
+#include "video/VideoUtils.h"
 #include "video/dialogs/GUIDialogVideoInfo.h"
 #include "video/jobs/VideoLibraryRefreshingSourceJob.h"
 #include "view/GUIViewState.h"
@@ -106,7 +108,9 @@ bool CGUIWindowVideoNav::OnAction(const CAction &action)
 
     if (pItem && pItem->HasVideoInfoTag())
     {
-      CVideoLibraryQueue::GetInstance().MarkAsWatched(pItem, pItem->GetVideoInfoTag()->GetPlayCount() == 0);
+      const bool watched = pItem->GetVideoInfoTag()->GetPlayCount() == 0;
+      if (VIDEO::UTILS::CanMarkWatched(*pItem, watched))
+        CVideoLibraryQueue::GetInstance().MarkAsWatched(pItem, watched);
       return true;
     }
   }
@@ -177,7 +181,7 @@ bool CGUIWindowVideoNav::OnMessage(CGUIMessage& message)
               *(item.GetVideoInfoTag()) = XFILE::CVideoDatabaseFile::GetVideoTag(item.GetURL());
               if (!item.GetVideoInfoTag()->IsEmpty())
               {
-                item.SetPath(item.GetVideoInfoTag()->m_strFileNameAndPath);
+                item.SetDynPath(item.GetVideoInfoTag()->m_strFileNameAndPath);
                 OnItemInfo(item);
               }
             }
@@ -414,7 +418,7 @@ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItem
     // The content is already set for videodb paths, set content for the other paths.
     if (!isVideoDb)
     {
-      if (URIUtils::PathEquals(items.GetPath(), "special://videoplaylists/"))
+      if (URIUtils::PathEquals(items.GetPath(), CUtil::PlaylistsPathOf(MediaSection::VIDEO)))
         items.SetContent(MEDIA::CONTENT::PLAYLISTS);
       else if (!items.IsVirtualDirectoryRoot())
       { // load info from the database
@@ -612,7 +616,7 @@ void CGUIWindowVideoNav::UpdateButtons()
   std::string strLabel;
 
   // "Playlists"
-  if (m_vecItems->IsPath("special://videoplaylists/"))
+  if (m_vecItems->IsPath(CUtil::PlaylistsPathOf(MediaSection::VIDEO)))
     strLabel = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(136);
   // "{Playlist Name}"
   else if (PLAYLIST::IsPlayList(*m_vecItems))
@@ -730,7 +734,7 @@ void CGUIWindowVideoNav::OnDeleteItem(const CFileItemPtr& pItem)
   if (!VIDEO::IsVideoDb(*m_vecItems) && !VIDEO::IsVideoDb(*pItem))
   {
     if (!pItem->IsPath(std::string{ITEM::PLACEHOLDER::NEW_SMART_PLAYLIST} + "video") &&
-        !pItem->IsPath("special://videoplaylists/") &&
+        !pItem->IsPath(CUtil::PlaylistsPathOf(MediaSection::VIDEO)) &&
         !pItem->IsPath(CSourcesDirectory::PathOf(MediaSection::VIDEO)) &&
         !URIUtils::IsProtocol(pItem->GetPath(), "newtag"))
       CGUIWindowVideoBase::OnDeleteItem(pItem);
@@ -764,8 +768,7 @@ void CGUIWindowVideoNav::OnDeleteItem(const CFileItemPtr& pItem)
       m_database.DeleteSet(params.GetSetId());
     }
   }
-  else if (m_vecItems->IsPath(CUtil::VideoPlaylistsLocation()) ||
-           m_vecItems->IsPath("special://videoplaylists/"))
+  else if (CUtil::IsPlaylistsPath(m_vecItems->GetPath(), MediaSection::VIDEO))
   {
     pItem->SetFolder(false);
     CFileUtils::DeleteItemWithConfirm(pItem);
@@ -807,9 +810,7 @@ void CGUIWindowVideoNav::GetContextButtons(int itemNumber, CContextButtons &butt
         !item->IsParentFolder() &&
         (profileManager->GetCurrentProfile().canWriteDatabases() || g_passwordManager.bMasterUser))
     {
-      CVideoDatabase database;
-      database.Open();
-      ADDON::ScraperPtr info = database.GetScraperForPath(item->GetPath());
+      ADDON::ScraperPtr info = VIDEO::LIBRARY::GetScraperForPath(item->GetPath());
 
       if (!item->IsLiveTV() && !item->IsAddonsPath() && !URIUtils::IsUPnP(item->GetPath()))
       {
@@ -830,8 +831,7 @@ void CGUIWindowVideoNav::GetContextButtons(int itemNumber, CContextButtons &butt
   else
   {
     // are we in the playlists location?
-    bool inPlaylists = m_vecItems->IsPath(CUtil::VideoPlaylistsLocation()) ||
-                       m_vecItems->IsPath("special://videoplaylists/");
+    const bool inPlaylists{CUtil::IsPlaylistsPath(m_vecItems->GetPath(), MediaSection::VIDEO)};
 
     if (item->HasVideoInfoTag() && item->HasProperty(ITEM::PROPERTY::ARTIST_MUSICID))
       buttons.Add(CONTEXT_BUTTON_GO_TO_ARTIST, 20396);
@@ -868,7 +868,7 @@ void CGUIWindowVideoNav::GetContextButtons(int itemNumber, CContextButtons &butt
           if (type == MEDIA::TYPE::MOVIE || type == MEDIA::TYPE::TV_SHOW ||
               type == MEDIA::TYPE::SEASON || type == MEDIA::TYPE::EPISODE ||
               type == MEDIA::TYPE::MUSIC_VIDEO || type == MEDIA::TYPE::VIDEO_COLLECTION ||
-              item->GetVideoInfoTag()->m_type == "tag")
+              type == MEDIA::TYPE::TAG)
             buttons.Add(CONTEXT_BUTTON_EDIT, 16106);
         }
         if (node == NodeType::ACTOR)
@@ -1053,10 +1053,6 @@ bool CGUIWindowVideoNav::OnClick(int iItem, const std::string &player)
             false))
       return true;
 
-    CVideoDatabase videodb;
-    if (!videodb.Open())
-      return true;
-
     // get the media type and convert from plural to singular (by removing the trailing "s")
     std::string mediaType = item->GetPath().substr(9);
     mediaType.pop_back();
@@ -1064,7 +1060,7 @@ bool CGUIWindowVideoNav::OnClick(int iItem, const std::string &player)
     if (localizedType.empty())
       return true;
 
-    if (!videodb.GetSingleValue("tag", "tag.tag_id", videodb.PrepareSQL("tag.name = '%s' AND tag.tag_id IN (SELECT tag_link.tag_id FROM tag_link WHERE tag_link.media_type = '%s')", strTag.c_str(), mediaType.c_str())).empty())
+    if (VIDEO::LIBRARY::HasTag(strTag, MEDIA::MediaTypeOf(mediaType)))
     {
       std::string strError = StringUtils::Format(
           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20463), strTag);
@@ -1072,21 +1068,12 @@ bool CGUIWindowVideoNav::OnClick(int iItem, const std::string &player)
       return true;
     }
 
-    int idTag = videodb.AddTag(strTag);
-    CFileItemList items;
+    const int idTag{VIDEO::LIBRARY::AddTag(strTag)};
+    std::vector<int> items;
     std::string strLabel = StringUtils::Format(
         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20464), localizedType);
     if (CGUIDialogVideoInfo::GetItemsForTag(strLabel, mediaType, items, idTag))
-    {
-      for (int index = 0; index < items.Size(); index++)
-      {
-        if (!items[index]->HasVideoInfoTag() || items[index]->GetVideoInfoTag()->m_iDbId <= 0)
-          continue;
-
-        videodb.AddTagToItem(items[index]->GetVideoInfoTag()->m_iDbId, idTag,
-                             MediaTypeFromName(mediaType));
-      }
-    }
+      VIDEO::LIBRARY::AddTagToItems(idTag, items, MediaTypeFromName(mediaType));
 
     Refresh(true);
     return true;

@@ -18,6 +18,8 @@
 #endif
 
 #ifdef TARGET_POSIX
+#include "platform/posix/utils/Descriptors.h"
+
 #include <dirent.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -73,6 +75,7 @@
 #include "filesystem/UPnPDirectory.h"
 #endif
 #include "guilib/TextureManager.h"
+#include "language/LanguageTag.h"
 #include "network/Network.h"
 #include "network/NetworkFileItemClassify.h"
 #include "platform/Environment.h"
@@ -91,9 +94,9 @@
 #include "utils/RegExp.h"
 #include "utils/StringUtils.h"
 #include "video/FilenameAttributes.h"
-#include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoManagerTypes.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
@@ -341,6 +344,7 @@ std::string CUtil::GetTitleFromPath(const std::string& strFileNameAndPath, bool 
 
 std::string CUtil::GetTitleFromPath(const CURL& url, bool bIsFolder /* = false */)
 {
+  auto& localizeStrings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
   // use above to get the filename
   std::string path(url.Get());
   URIUtils::RemoveSlashAtEnd(path);
@@ -374,10 +378,9 @@ std::string CUtil::GetTitleFromPath(const CURL& url, bool bIsFolder /* = false *
     const std::string strFileNameAndPath = url.Get();
     const size_t genre = strFileNameAndPath.find_first_of('=');
     if(genre == std::string::npos)
-      strFilename = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(260);
+      strFilename = localizeStrings.Get(260);
     else
-      strFilename = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(260) + " - " +
-                    strFileNameAndPath.substr(genre + 1).c_str();
+      strFilename = localizeStrings.Get(260) + " - " + strFileNameAndPath.substr(genre + 1).c_str();
   }
 
   // Windows SMB Network (SMB)
@@ -385,7 +388,7 @@ std::string CUtil::GetTitleFromPath(const CURL& url, bool bIsFolder /* = false *
   {
     if (url.GetHostName().empty())
     {
-      strFilename = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20171);
+      strFilename = localizeStrings.Get(20171);
     }
     else
     {
@@ -393,17 +396,29 @@ std::string CUtil::GetTitleFromPath(const CURL& url, bool bIsFolder /* = false *
     }
   }
 
+  // Folder or USB storage of this device (wasm)
+  else if (url.IsProtocol("device") && strFilename.empty())
+  {
+    std::vector<CMediaSource> drives;
+    CServiceBroker::GetMediaManager().GetLocalDrives(drives);
+    CServiceBroker::GetMediaManager().GetRemovableDrives(drives);
+    const std::string root = "device://" + url.GetHostName() + "/";
+    const auto it = std::ranges::find_if(drives, [&root](const CMediaSource& drive)
+                                         { return drive.strPath == root; });
+    strFilename = it != drives.end() ? it->strName : url.GetHostName();
+  }
+
   // Root file views
   else if (url.IsProtocol("sources"))
-    strFilename = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(744);
+    strFilename = localizeStrings.Get(744);
 
   // Music Playlists
-  else if (StringUtils::StartsWith(path, "special://musicplaylists"))
-    strFilename = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(136);
+  else if (URIUtils::PathHasParent(path + "/", PlaylistsPathOf(KODI::MEDIA::MediaSection::MUSIC)))
+    strFilename = localizeStrings.Get(136);
 
   // Video Playlists
-  else if (StringUtils::StartsWith(path, "special://videoplaylists"))
-    strFilename = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(136);
+  else if (URIUtils::PathHasParent(path + "/", PlaylistsPathOf(KODI::MEDIA::MediaSection::VIDEO)))
+    strFilename = localizeStrings.Get(136);
 
   else if (URIUtils::HasParentInHostname(url) && strFilename.empty())
   {
@@ -1385,9 +1400,12 @@ namespace
 std::vector<std::string> PlaylistsFoldersOf(KODI::MEDIA::MediaSection section)
 {
   const std::string path = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH);
-  return {URIUtils::AddFileToFolder(path, section == KODI::MEDIA::MediaSection::MUSIC ? "music"
-                                                                                      : "video"),
-          URIUtils::AddFileToFolder(path, "mixed")};
+  if (section == KODI::MEDIA::MediaSection::GAMES)
+    return {URIUtils::AddFileToFolder(path, CUtil::GAME_PLAYLISTS_FOLDER)};
+  return {URIUtils::AddFileToFolder(path, section == KODI::MEDIA::MediaSection::MUSIC
+                                              ? CUtil::MUSIC_PLAYLISTS_FOLDER
+                                              : CUtil::VIDEO_PLAYLISTS_FOLDER),
+          URIUtils::AddFileToFolder(path, CUtil::MIXED_PLAYLISTS_FOLDER)};
 }
 } // namespace
 
@@ -1411,9 +1429,25 @@ std::string CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection section)
       return "special://musicplaylists/";
     case KODI::MEDIA::MediaSection::VIDEO:
       return "special://videoplaylists/";
+    case KODI::MEDIA::MediaSection::GAMES:
+      return "special://gameplaylists/";
     default:
       return {};
   }
+}
+
+bool CUtil::IsPlaylistsPath(const std::string& path, KODI::MEDIA::MediaSection section)
+{
+  const std::string playlists{PlaylistsPathOf(section)};
+  if (playlists.empty())
+    return false;
+  if (URIUtils::PathEquals(path, playlists))
+    return true;
+  return URIUtils::PathEquals(path, section == KODI::MEDIA::MediaSection::MUSIC
+                                        ? MusicPlaylistsLocation()
+                                    : section == KODI::MEDIA::MediaSection::GAMES
+                                        ? GamePlaylistsLocation()
+                                        : VideoPlaylistsLocation());
 }
 
 bool CUtil::IsInPlaylistsFolder(const std::string& path, KODI::MEDIA::MediaSection section)
@@ -1438,7 +1472,7 @@ std::string CUtil::GamePlaylistsLocation()
   const std::string path =
       CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
           CSettings::SETTING_SYSTEM_PLAYLISTSPATH);
-  return URIUtils::AddFileToFolder(path, "games");
+  return URIUtils::AddFileToFolder(path, GAME_PLAYLISTS_FOLDER);
 }
 
 void CUtil::DeleteMusicDatabaseDirectoryCache()
@@ -1717,6 +1751,7 @@ bool CUtil::Command(const std::vector<std::string>& arrArgs, bool waitExit)
   printf("\n");
 #endif
 
+  const long descriptorLimit = KODI::UTILS::POSIX::GetDescriptorLimit();
   pid_t child = fork();
   int n = 0;
   if (child == 0)
@@ -1730,9 +1765,7 @@ bool CUtil::Command(const std::vector<std::string>& arrArgs, bool waitExit)
       else if (child != 0)
         _exit(0);
     }
-    close(0);
-    close(1);
-    close(2);
+    KODI::UTILS::POSIX::CloseDescriptorsFrom(0, descriptorLimit);
     if (!arrArgs.empty())
     {
       char **args = (char **)alloca(sizeof(char *) * (arrArgs.size() + 3));
@@ -1983,12 +2016,15 @@ void CUtil::GetVideoBasePathAndFileName(const std::string& videoPath,
 void CUtil::GetItemsToScan(const std::string& videoPath,
                            const std::string& item_exts,
                            const std::vector<std::string>& sub_dirs,
-                           CFileItemList& items)
+                           CFileItemList& items,
+                           int listingFlags /* = 0 */)
 {
   int flags = DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_NO_FILE_INFO;
 
+  // Only the video's folder is listed with the flags given: a scan that has just listed it can read
+  // it from the cache, but hasn't listed the folders of subtitles in it
   if (!videoPath.empty())
-    CDirectory::GetDirectory(videoPath, items, item_exts, flags);
+    CDirectory::GetDirectory(videoPath, items, item_exts, flags | listingFlags);
 
   std::vector<std::string> additionalPaths;
   for (const auto &item : items)
@@ -2060,13 +2096,11 @@ int CUtil::DetermineArchiveAndScanForAssociatedItems(const std::string& path,
                                                      std::vector<std::string>& associatedFiles,
                                                      int depth /* = 0 */)
 {
-  std::string archiveExtensions{CServiceBroker::GetFileExtensionProvider().GetArchiveExtensions()};
-  if (!archiveExtensions.empty() && archiveExtensions.back() != '|')
-    archiveExtensions += '|';
-  const std::string extension{URIUtils::GetExtension(path)};
-
+  // .tar.gz and the like are only in the compound list
+  const auto& extensions{CServiceBroker::GetFileExtensionProvider()};
   if (URIUtils::IsRAR(path) || URIUtils::IsZIP(path) ||
-      (!extension.empty() && archiveExtensions.find(extension + "|") != std::string::npos))
+      URIUtils::HasExtension(path, extensions.GetArchiveExtensions() + '|' +
+                                       extensions.GetCompoundArchiveExtensions()))
   {
     return ScanArchiveForAssociatedItems(path, videoName, item_exts, associatedFiles, depth);
   }
@@ -2268,15 +2302,15 @@ bool CUtil::IsDiscPlaylistExtra(const std::string& videoPath, const CVideoInfoTa
 
   // A whole disc played from one of its playlists has the playlist's path in its tag, but the
   // library still holds the disc under the same file id
-  CVideoDatabase db;
   CVideoInfoTag stored;
-  return db.Open() && db.GetFileInfo("", stored, tag->m_iFileId) &&
+  return VIDEO::LIBRARY::GetFileInfo("", stored, tag->m_iFileId) &&
          URIUtils::IsBlurayPath(stored.m_strFileNameAndPath);
 }
 
 void CUtil::ScanForExternalSubtitles(const std::string& strMovie,
                                      std::vector<std::string>& vecSubtitles,
-                                     const CVideoInfoTag* tag /* = nullptr */)
+                                     const CVideoInfoTag* tag /* = nullptr */,
+                                     int listingFlags /* = 0 */)
 {
   auto start = std::chrono::steady_clock::now();
 
@@ -2307,7 +2341,7 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie,
   CFileItemList items;
   const std::vector<std::string> common_sub_dirs = { "subs", "subtitles", "vobsubs", "sub", "vobsub", "subtitle" };
   const std::string subtitleExtensions = CServiceBroker::GetFileExtensionProvider().GetSubtitleExtensions();
-  GetItemsToScan(strBasePath, subtitleExtensions, common_sub_dirs, items);
+  GetItemsToScan(strBasePath, subtitleExtensions, common_sub_dirs, items, listingFlags);
 
   // A version (playlist) of a bluray has subtitles of its own beside the disc, and only there, as
   // another folder could be shared by many discs
@@ -2343,6 +2377,7 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie,
     strLookInPaths.push_back(strPath2);
   }
 
+  // Not read from the cache, as a scan lists it nowhere else: what the cache holds may be old
   int flags = DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_NO_FILE_INFO;
   for (const std::string& path : strLookInPaths)
   {
@@ -2431,21 +2466,6 @@ std::optional<StreamFlags> ExternalStreamFlagFromToken(std::string_view token)
 
   return it->second;
 }
-
-/*!
- * \brief The language a filename token states.
- * \param[in] token One token of the filename.
- * \return The language, or nullopt where the token states none.
- */
-std::optional<KODI::LANGUAGE::CLanguageTag> ExternalStreamLanguageFromToken(
-    const std::string& token)
-{
-  // _ stands in for the BCP 47 subtag separator, since - separates the filename's own tokens
-  std::string langCode{token};
-  std::ranges::replace(langCode, '_', '-');
-
-  return KODI::LANGUAGE::CLanguageTag::TryParse(langCode);
-}
 } // namespace
 
 ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(
@@ -2495,6 +2515,7 @@ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(
 
     // The tokens are read from the end of the filename towards the front, so of several languages
     // the one nearest the extension is the stream's and the rest belong to its name
+    bool languageFound{false};
     for (auto it = tokens.rbegin(); it != tokens.rend(); ++it)
     {
       if (const auto flag = ExternalStreamFlagFromToken(*it); flag.has_value())
@@ -2503,11 +2524,12 @@ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(
         continue;
       }
 
-      if (info.language.IsEmpty())
+      if (!languageFound)
       {
-        if (const auto tag = ExternalStreamLanguageFromToken(*it); tag.has_value())
+        if (const auto tag = KODI::LANGUAGE::CLanguageTag::TryParse(*it); tag.has_value())
         {
           info.language = *tag;
+          languageFound = true;
           continue;
         }
       }
@@ -2522,8 +2544,8 @@ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(
   if (info.flag == 0)
     info.flag = StreamFlags::FLAG_NONE;
 
-  CLog::Log(LOGDEBUG, "{} - Language = '{}' / Name = '{}' / Flag = '{}' from {}", __FUNCTION__,
-            info.language.AsBcp47(), info.name, info.flag, CURL::GetRedacted(associatedFile));
+  CLog::LogF(LOGDEBUG, "Language = '{}' / Name = '{}' / Flag = '{}' from {}",
+             info.language.ToString(), info.name, info.flag, CURL::GetRedacted(associatedFile));
 
   return info;
 }
@@ -2667,10 +2689,8 @@ void CUtil::ScanForExternalAudio(const std::string& videoPath,
 
   std::vector<std::string> exts = StringUtils::Split(CServiceBroker::GetFileExtensionProvider().GetMusicExtensions(), "|");
 
-  CVideoDatabase database;
-  database.Open();
   // The setting is a source's, found by the start of the video's path, which for a disc is its file
-  bool useAllExternalAudio = database.GetUseAllExternalAudioForVideo(
+  bool useAllExternalAudio = VIDEO::LIBRARY::GetUseAllExternalAudioForVideo(
       URIUtils::IsBlurayPath(videoPath) ? URIUtils::GetDiscFile(videoPath) : videoPath);
 
   if (useAllExternalAudio)

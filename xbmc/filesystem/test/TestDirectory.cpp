@@ -49,6 +49,22 @@ TEST(TestDirectory, General)
   EXPECT_FALSE(XFILE::CDirectory::Exists(tmppath1));
 }
 
+TEST(TestDirectory, ExistsAfterCreateInListedFolder)
+{
+  const std::string parent{
+      URIUtils::AddFileToFolder(CSpecialProtocol::TranslatePath("special://temp/"), "listed")};
+  const std::string child{URIUtils::AddFileToFolder(parent, "child")};
+  ASSERT_TRUE(XFILE::CDirectory::Create(parent));
+
+  // Listing the parent puts it in the directory cache
+  CFileItemList items;
+  ASSERT_TRUE(XFILE::CDirectory::GetDirectory(parent, items, "", XFILE::DIR_FLAG_DEFAULTS));
+
+  EXPECT_TRUE(XFILE::CDirectory::Create(child));
+  EXPECT_TRUE(XFILE::CDirectory::Exists(child));
+  EXPECT_TRUE(XFILE::CDirectory::RemoveRecursive(parent));
+}
+
 TEST(TestDirectory, CreateRecursive)
 {
   auto path1 = URIUtils::AddFileToFolder(
@@ -83,11 +99,9 @@ TEST(TestDirectory, CreateForDotM3uFolder)
 #ifdef HAVE_LIBBLURAY
 TEST(TestDirectory, BlurayResolve)
 {
-  CFileItem item;
-  CVideoInfoTag* tag{item.GetVideoInfoTag()};
-
   // Emulate first play of removable bluray disc
-  item.SetPath("E:\\BDMV\\index.bdmv");
+  CFileItem item{"E:\\BDMV\\index.bdmv", false};
+  CVideoInfoTag* tag{item.GetVideoInfoTag()};
   std::string pathToResolve{
       "bluray://removable%3a%2f%2fsometitle_0000000000000000000000000000000000000000%00%cc"
       "/BDMV/index.bdmv"};

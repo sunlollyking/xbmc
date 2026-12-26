@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <includes>
+	<variable name="BatteryColorVar">
+		<value condition="String.IsEqual(ListItem.Property(batterystate),charging) | String.IsEqual(ListItem.Property(batterystate),full)">FF85DF9C</value>
+		<value condition="!String.IsEqual(ListItem.Property(batterystate),discharging) | String.IsEmpty(ListItem.Property(battery)) | Integer.IsLess(ListItem.Property(battery),0) | Integer.IsGreater(ListItem.Property(battery),100)">FFFFFFFF</value>
+		<value condition="Integer.IsGreater(ListItem.Property(battery),50)">FFFFC080</value>
+		<value condition="Integer.IsGreater(ListItem.Property(battery),25)">FFFFAA42</value>
+		<value condition="Integer.IsGreater(ListItem.Property(battery),10)">FFFF7038</value>
+		<value>FFFF5050</value>
+	</variable>
 	<variable name="PVRStatusImageVar">
 		<value condition="ListItem.IsRecording">windows/pvr/record.png</value>
 		<value condition="ListItem.HasTimer | ListItem.HasTimerSchedule">windows/pvr/timer.png</value>
@@ -80,7 +88,7 @@
 		<value>$INFO[ListItem.Icon]</value>
 	</variable>
 	<variable name="ListLabelVar">
-		<value condition="!$EXP[videoasset_true] + !String.IsEmpty(ListItem.VideoVersionName) + [!ListItem.HasVideoVersions | System.GetBool(videolibrary.flattenversions)] + !String.IsEqual(ListItem.VideoVersionName,$LOCALIZE[40400])">$VAR[ListLabelTitleVar]$INFO[ListItem.VideoVersionName, [COLOR grey][,][/COLOR]]</value>
+		<value condition="!$EXP[videoasset_true] + !String.IsEmpty(ListItem.VideoVersionName) + [!ListItem.HasVideoVersions | System.GetBool(videolibrary.flattenversions)] + !ListItem.IsDefaultVideoVersionName">$VAR[ListLabelTitleVar]$INFO[ListItem.VideoVersionName, [COLOR grey][,][/COLOR]]</value>
 		<value condition="ListItem.HasVideoVersions + Window.IsActive(videoplaylist)">$INFO[ListItem.Label]$INFO[ListItem.VideoVersionName, [I](,)[/I]]</value>
 		<value condition="String.IsEqual(ListItem.DbType,episode) + Window.IsActive(videoplaylist)">$INFO[ListItem.TVShowtitle,,: ]$INFO[ListItem.Season,,x]$INFO[ListItem.Episode,,. ]$INFO[ListItem.Title]</value>
 		<value condition="String.IsEqual(ListItem.DbType,musicvideo) + Window.IsActive(videoplaylist)">$INFO[ListItem.Artist,, - ]$INFO[ListItem.Title]</value>
@@ -1016,8 +1024,12 @@
 	<variable name="MediaVideoPropVar">
 		<value condition="VideoPlayer.IsStereoscopic + Window.IsActive(fullscreenvideo)">3D$INFO[VideoPlayer.VideoResolution, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoResolutionTypeVar, ]$VAR[VideoHDRTypeVar, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoCodecVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[VideoPlayer.VideoAspect, [COLOR border_alpha]&#8226;[/COLOR] ,:1]</value>
 		<value condition="Window.IsActive(fullscreenvideo)">$INFO[VideoPlayer.VideoResolution]$VAR[VideoResolutionTypeVar, ]$VAR[VideoHDRTypeVar, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoCodecVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[VideoPlayer.VideoAspect, [COLOR border_alpha]&#8226;[/COLOR] ,:1]</value>
-		<value condition="ListItem.IsStereoscopic">3D$INFO[ListItem.VideoResolution, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoResolutionTypeVar, ]$VAR[VideoHDRType1Var, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoHDRType2Var, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoCodecVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[ListItem.VideoAspect, [COLOR border_alpha]&#8226;[/COLOR] ,:1]</value>
-		<value>$INFO[ListItem.VideoResolution]$VAR[VideoResolutionTypeVar, ]$VAR[VideoHDRType1Var, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoHDRType2Var, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoCodecVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[ListItem.VideoAspect, [COLOR border_alpha]&#8226;[/COLOR] ,:1]</value>
+		<value condition="ListItem.IsStereoscopic">3D$INFO[ListItem.VideoResolution, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoResolutionTypeVar, ]$VAR[VideoHDRType1Var, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoHDRType2Var, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoCodecVar, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[ListItemAspectVar, [COLOR border_alpha]&#8226;[/COLOR] ,:1]</value>
+		<value>$INFO[ListItem.VideoResolution]$VAR[VideoResolutionTypeVar, ]$VAR[VideoHDRType1Var, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoHDRType2Var, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[VideoCodecVar, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[ListItemAspectVar, [COLOR border_alpha]&#8226;[/COLOR] ,:1]</value>
+	</variable>
+	<variable name="ListItemAspectVar">
+		<value condition="!String.IsEmpty(ListItem.ContentAspect)">$INFO[ListItem.ContentAspect]</value>
+		<value>$INFO[ListItem.VideoAspect]</value>
 	</variable>
 	<variable name="MediaAudioPropVar">
 		<value condition="String.IsEqual(VideoPlayer.AudioLanguage,und) + Window.IsActive(fullscreenvideo)">$VAR[AudioCodecFlagVar]$VAR[AudioChannelsVar, ]</value>

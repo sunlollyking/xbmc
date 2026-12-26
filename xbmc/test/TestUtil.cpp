@@ -7,6 +7,7 @@
  */
 
 #include "DatabaseManager.h"
+#include "FileItemList.h"
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "Util.h"
@@ -29,6 +30,8 @@
 #include "video/VideoManagerTypes.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 #include <vector>
@@ -61,9 +64,7 @@ TEST(TestUtil, GetQualifiedFilename)
 TEST(TestUtil, IsInPlaylistsFolderFollowsThePlaylistsSetting)
 {
   using KODI::MEDIA::MediaSection;
-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  const std::string original{settings->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH)};
-  settings->SetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH, "special://temp/lists/");
+  const CScopedSetting playlists{CSettings::SETTING_SYSTEM_PLAYLISTSPATH, "special://temp/lists/"};
 
   EXPECT_TRUE(CUtil::IsInPlaylistsFolder("special://temp/lists/video/a.m3u", MediaSection::VIDEO));
   EXPECT_FALSE(CUtil::IsInPlaylistsFolder("special://temp/lists/video/a.m3u", MediaSection::MUSIC));
@@ -72,8 +73,6 @@ TEST(TestUtil, IsInPlaylistsFolderFollowsThePlaylistsSetting)
   EXPECT_FALSE(
       CUtil::IsInPlaylistsFolder("special://profile/playlists/video/a.m3u", MediaSection::VIDEO));
   EXPECT_FALSE(CUtil::IsInPlaylistsFolder("special://temp/lists/video/a.m3u", MediaSection::FILES));
-
-  settings->SetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH, original);
 }
 
 TEST(TestUtil, MakeLegalPath)
@@ -974,7 +973,7 @@ TEST_P(TestExternalStreamDetails, GetExternalStreamDetailsFromFilename)
   const ExternalStreamInfo info =
       CUtil::GetExternalStreamDetailsFromFilename(GetParam().videoPath, GetParam().associatedFile);
 
-  EXPECT_EQ(info.language.AsBcp47(), GetParam().language);
+  EXPECT_EQ(info.language.ToString(), GetParam().language);
   EXPECT_EQ(info.flag, GetParam().flag);
 }
 
@@ -1285,6 +1284,25 @@ TEST(TestUtil, IsAnotherVersionsFile)
                                             "/movies/M3GAN/M3GAN.mkv"));
 }
 
+namespace
+{
+class CUtilArchiveCheck : public CUtil
+{
+public:
+  using CUtil::DetermineArchiveAndScanForAssociatedItems;
+};
+} // namespace
+
+// A video's .tar.gz is an archive to look in, not its audio or subtitle
+TEST(TestUtil, ACompoundArchiveIsLookedIn)
+{
+  std::vector<std::string> found;
+  EXPECT_NE(-1, CUtilArchiveCheck::DetermineArchiveAndScanForAssociatedItems(
+                    "/movies/Film.tar.gz", "Film", {".srt"}, found));
+  EXPECT_EQ(-1, CUtilArchiveCheck::DetermineArchiveAndScanForAssociatedItems(
+                    "/movies/Film.ac3", "Film", {".srt"}, found));
+}
+
 //! The external audio found for playlist 800 of the disc, sorted
 class TestVersionAudio : public TestVersionSubtitles
 {
@@ -1486,7 +1504,7 @@ TEST(TestUtil, ExternalStreamDetailsOfABlurayVersionsSubtitle)
   {
     const ExternalStreamInfo info{CUtil::GetExternalStreamDetailsFromFilename(
         URIUtils::GetBlurayPlaylistPath(disc, 800), subtitle)};
-    EXPECT_EQ(info.language.AsBcp47(), "en") << subtitle;
+    EXPECT_EQ(info.language.ToString(), "en") << subtitle;
     EXPECT_EQ(info.flag, StreamFlags::FLAG_FORCED) << subtitle;
     EXPECT_EQ(info.name, external) << subtitle;
   }
@@ -1579,6 +1597,14 @@ TEST_F(TestTitleFromPath, DecodesAnArchiveNameOnlyWhenItsParentIsAUrl)
             CUtil::GetTitleFromPath("zip://%2fmedia%2f100%2520proof.zip/", true));
 }
 
+TEST_F(TestTitleFromPath, NamesThePlaylistsFolders)
+{
+  const std::string playlists{
+      CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(136)};
+  EXPECT_EQ(playlists, CUtil::GetTitleFromPath("special://musicplaylists/"));
+  EXPECT_EQ(playlists, CUtil::GetTitleFromPath("special://videoplaylists/"));
+}
+
 TEST(TestUtil, FoundationNativeAndNestedNormalization)
 {
   EXPECT_EQ("relative?name#part+100%.mkv", CUtil::ValidatePath("relative?name#part+100%.mkv"));
@@ -1625,6 +1651,67 @@ protected:
 };
 } // namespace
 
+// A scan that has just listed the video's folder looks for its subtitles in that listing
+TEST_F(TestCustomSubtitleFolder, SubtitlesAreFoundInTheListingsAScanTook)
+{
+  XFILE::CFile file;
+  ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(m_folder, "Film.en.srt"), true));
+  file.Close();
+  std::string subs{URIUtils::AddFileToFolder(m_folder, "Subs")};
+  URIUtils::AddSlashAtEnd(subs);
+  ASSERT_TRUE(XFILE::CDirectory::Create(subs));
+  ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(subs, "Film.fr.srt"), true));
+  file.Close();
+
+  std::vector<std::string> listed;
+  CUtil::ScanForExternalSubtitles(m_video, listed);
+  CFileItemList items;
+  ASSERT_TRUE(XFILE::CDirectory::GetDirectory(
+      m_folder, items, "", XFILE::DIR_FLAG_GET_HIDDEN | XFILE::DIR_FLAG_NO_FILE_DIRS));
+  std::vector<std::string> cached;
+  CUtil::ScanForExternalSubtitles(m_video, cached, nullptr, XFILE::DIR_FLAG_READ_CACHE);
+
+  std::ranges::sort(listed);
+  std::ranges::sort(cached);
+  EXPECT_EQ(2U, listed.size());
+  EXPECT_EQ(listed, cached);
+}
+
+// A folder of subtitles in the video's folder, which the scan hasn't listed, is listed afresh,
+// though the cache holds an older listing of it
+TEST_F(TestCustomSubtitleFolder, AFolderOfSubtitlesBesideTheVideoIsListedAfresh)
+{
+  std::string subs{URIUtils::AddFileToFolder(m_folder, "Subs")};
+  URIUtils::AddSlashAtEnd(subs);
+  ASSERT_TRUE(XFILE::CDirectory::Create(subs));
+  // As a scan does, the video's folder is listed before its subtitles are looked for
+  const auto listFolder{[this]
+                        {
+                          CFileItemList items;
+                          return XFILE::CDirectory::GetDirectory(m_folder, items, "",
+                                                                 XFILE::DIR_FLAG_GET_HIDDEN |
+                                                                     XFILE::DIR_FLAG_NO_FILE_DIRS);
+                        }};
+  ASSERT_TRUE(listFolder());
+  std::vector<std::string> before;
+  CUtil::ScanForExternalSubtitles(m_video, before, nullptr, XFILE::DIR_FLAG_READ_CACHE);
+  // Added as another program adds it, unseen by the directory cache
+  const std::string subtitle{URIUtils::AddFileToFolder(subs, "Film.fr.srt")};
+  {
+    const std::ofstream file{std::filesystem::path{
+        std::u8string{reinterpret_cast<const char8_t*>(subtitle.data()), subtitle.size()}}};
+    ASSERT_TRUE(file.is_open());
+  }
+  // The next scan lists the video's folder again, but not the folder of subtitles in it
+  ASSERT_TRUE(listFolder());
+
+  std::vector<std::string> found;
+  CUtil::ScanForExternalSubtitles(m_video, found, nullptr, XFILE::DIR_FLAG_READ_CACHE);
+
+  EXPECT_TRUE(before.empty());
+  EXPECT_EQ(1U, found.size());
+}
+
 TEST_F(TestCustomSubtitleFolder, AFolderThatDoesNotExistStaysDisabled)
 {
   ASSERT_TRUE(Settings()->SetString(CSettings::SETTING_SUBTITLES_CUSTOMPATH,
@@ -1649,6 +1736,29 @@ TEST_F(TestCustomSubtitleFolder, AFolderThatExistsIsSearched)
   CUtil::ScanForExternalSubtitles(m_video, found);
 
   EXPECT_EQ(1, CMediaSettings::GetInstance().GetAdditionalSubtitleDirectoryChecked());
+  EXPECT_EQ(1U, found.size());
+}
+
+// A scan reads what it has just listed from the directory cache, but lists the custom folder afresh
+TEST_F(TestCustomSubtitleFolder, AScanListsTheFolderAfresh)
+{
+  const std::string subtitles{URIUtils::AddFileToFolder(m_folder, "AlternateCaptions\\")};
+  ASSERT_TRUE(XFILE::CDirectory::Create(subtitles));
+  ASSERT_TRUE(Settings()->SetString(CSettings::SETTING_SUBTITLES_CUSTOMPATH, subtitles));
+  std::vector<std::string> before;
+  CUtil::ScanForExternalSubtitles(m_video, before);
+  // Added as another program adds it, unseen by the directory cache
+  const std::string subtitle{URIUtils::AddFileToFolder(subtitles, "Film.en.srt")};
+  {
+    const std::ofstream file{std::filesystem::path{
+        std::u8string{reinterpret_cast<const char8_t*>(subtitle.data()), subtitle.size()}}};
+    ASSERT_TRUE(file.is_open());
+  }
+
+  std::vector<std::string> found;
+  CUtil::ScanForExternalSubtitles(m_video, found, nullptr, XFILE::DIR_FLAG_READ_CACHE);
+
+  EXPECT_TRUE(before.empty());
   EXPECT_EQ(1U, found.size());
 }
 
@@ -1817,7 +1927,7 @@ TEST(TestUtil, ExternalStreamDetailsOfAnEpisodesSubtitle)
   {
     const ExternalStreamInfo info{
         CUtil::GetExternalStreamDetailsFromFilename(video, subtitle, &tag)};
-    EXPECT_EQ(info.language.AsBcp47(), "en") << subtitle;
+    EXPECT_EQ(info.language.ToString(), "en") << subtitle;
     EXPECT_EQ(info.flag, StreamFlags::FLAG_FORCED) << subtitle;
     EXPECT_EQ(info.name, external) << subtitle;
   }

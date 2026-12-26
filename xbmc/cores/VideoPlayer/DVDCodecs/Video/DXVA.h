@@ -28,6 +28,8 @@ namespace DXVA
 {
 class CDecoder;
 
+class CSurfaceReadback;
+
 class CVideoBuffer : public ::CVideoBuffer
 {
   template<typename TBuffer>
@@ -42,6 +44,11 @@ public:
   virtual void Initialize(CDecoder* decoder);
   virtual HRESULT GetResource(ID3D11Resource** ppResource);
   virtual unsigned GetIdx();
+
+  ReductionResult ReduceForAnalysis(KODI::VIDEO::GEOMETRY::ReducedFrame& reduction,
+                                    unsigned int sourceWidth,
+                                    unsigned int sourceHeight,
+                                    unsigned int targetWidth) override;
 
   ID3D11View* view = nullptr;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -143,10 +150,11 @@ private:
   bool GetConfig(const D3D11_VIDEO_DECODER_DESC& format, D3D11_VIDEO_DECODER_CONFIG& config) const;
 
   static weak_ptr m_context;
+  //! Lock order: CDecoder::m_section, then m_section. Never block on a decoder section
+  //! while holding m_section.
   static CCriticalSection m_section;
 
-  UINT m_input_count = 0;
-  GUID* m_input_list = nullptr;
+  std::vector<GUID> m_input_list;
   bool m_atiWorkaround = false;
   bool m_sharingAllowed = false;
   Microsoft::WRL::ComPtr<ID3D11VideoContext> m_pD3D11Context;
@@ -178,6 +186,10 @@ public:
   size_t Size();
   bool HasFree();
 
+  //! \brief The pool-wide readback scaler, created on first use. Its D3D objects are
+  //! per-stream, not per-buffer. Owned by the pool, which outlives every buffer in it.
+  CSurfaceReadback* GetReadback();
+
 protected:
   void Reset();
   virtual CVideoBuffer* CreateBuffer(int idx) = 0;
@@ -188,6 +200,7 @@ protected:
   std::deque<size_t> m_freeViews;
   std::vector<CVideoBuffer*> m_out;
   std::deque<size_t> m_freeOut;
+  std::unique_ptr<CSurfaceReadback> m_readback;
 };
 
 template<typename TBuffer>
@@ -219,7 +232,6 @@ public:
 
   bool OpenDecoder();
   int GetBuffer(AVCodecContext* avctx, AVFrame* pic);
-  void ReleaseBuffer(uint8_t* data);
   void Close();
   void CloseDXVADecoder();
 

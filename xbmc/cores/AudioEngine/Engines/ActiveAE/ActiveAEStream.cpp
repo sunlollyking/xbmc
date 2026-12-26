@@ -53,6 +53,8 @@ CActiveAEStream::CActiveAEStream(AEAudioFormat* format, unsigned int streamid, C
   m_clockSpeed = 1.0;
 }
 
+CActiveAEStream::~CActiveAEStream() = default;
+
 void CActiveAEStream::IncFreeBuffers()
 {
   std::unique_lock lock(m_streamLock);
@@ -195,16 +197,33 @@ double CActiveAEStream::CalcResampleRatio(double error)
   double clockspeed = 1.0;
   if (m_pClock)
   {
-    clockspeed = m_pClock->GetClockSpeed();
+    clockspeed = GetForwardClockSpeed();
     if (m_clockSpeed != clockspeed)
       m_resampleIntegral = 0;
     m_clockSpeed = clockspeed;
   }
 
-  double ret = 1.0 / clockspeed + proportional + m_resampleIntegral;
+  double ret = RatioForSpeed(clockspeed, proportional + m_resampleIntegral);
   //CLog::Log(LOGINFO,"----- error: {:f}, rr: {:f}, prop: {:f}, int: {:f}",
   //                    error, ret, proportional, m_resampleIntegral);
   return ret;
+}
+
+double CActiveAEStream::RatioForSpeed(double clockSpeed, double correction)
+{
+  // Correct the speed audio plays at rather than the ratio, its inverse, so corrections act the
+  // same at any clock speed. Catch up at no more than twice the clock speed.
+  return 1.0 / std::clamp(clockSpeed - correction, 0.5 * clockSpeed, 2.0 * clockSpeed);
+}
+
+double CActiveAEStream::GetForwardClockSpeed() const
+{
+  return ForwardSpeed(m_pClock ? m_pClock->GetClockSpeed() : 1.0);
+}
+
+double CActiveAEStream::ForwardSpeed(double clockSpeed)
+{
+  return clockSpeed > 0.0 ? clockSpeed : 1.0;
 }
 
 std::chrono::milliseconds CActiveAEStream::GetErrorInterval()
@@ -391,6 +410,11 @@ void CActiveAEStream::Pause()
   m_activeAE->PauseStream(this, true);
 }
 
+void CActiveAEStream::Hold()
+{
+  m_activeAE->HoldStream(this);
+}
+
 void CActiveAEStream::Resume()
 {
   m_activeAE->PauseStream(this, false);
@@ -574,6 +598,11 @@ enum AEDataFormat CActiveAEStream::GetDataFormat() const
   return m_format.m_dataFormat;
 }
 
+bool CActiveAEStream::HasSinkFormatChanged() const
+{
+  return m_sinkFormatChanged;
+}
+
 void CActiveAEStream::RegisterAudioCallback(IAudioCallback* pCallback)
 {
 }
@@ -732,18 +761,17 @@ bool CActiveAEStreamBuffers::IsDrained()
     return false;
 }
 
-void CActiveAEStreamBuffers::SetRR(double rr, double atempoThreshold)
+void CActiveAEStreamBuffers::SetRR(double rr, double atempoThreshold, bool keepTempo)
 {
-  if (fabs(rr - 1.0) < atempoThreshold)
-  {
-    m_resampleBuffers->SetRR(rr);
-    m_atempoBuffers->SetTempo(1.0);
-  }
-  else
-  {
-    m_resampleBuffers->SetRR(1.0);
-    m_atempoBuffers->SetTempo(1.0/rr);
-  }
+  // Atempo forgets how far its output has drifted from the tempo whenever the tempo changes, so
+  // its output stops matching the input it is counted as having consumed. Keep its tempo for small
+  // corrections and leave them to the resampler, as at normal speed.
+  float tempo = m_atempoBuffers->GetTempo();
+  if (!keepTempo || fabs(rr * static_cast<double>(tempo) - 1.0) >= atempoThreshold)
+    tempo = static_cast<float>(fabs(rr - 1.0) < atempoThreshold ? 1.0 : 1.0 / rr);
+
+  m_resampleBuffers->SetRR(rr * static_cast<double>(tempo));
+  m_atempoBuffers->SetTempo(tempo);
 }
 
 double CActiveAEStreamBuffers::GetRR()

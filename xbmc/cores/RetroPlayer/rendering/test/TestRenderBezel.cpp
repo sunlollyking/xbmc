@@ -41,34 +41,34 @@ struct Picture
 TEST(TestRenderBezel, FindsClearWindow)
 {
   Picture picture;
-  picture.Fill(12, 2, 52, 34, 0);
+  picture.Fill(12, 4, 52, 32, 0);
 
   CRect window;
   ASSERT_TRUE(
-      CRenderBezel::FindWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
-  EXPECT_EQ(CRect(12, 2, 52, 34), window);
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+  EXPECT_EQ(CRect(12, 4, 52, 32), window);
 }
 
 TEST(TestRenderBezel, FindsGlassWindow)
 {
   Picture picture;
-  picture.Fill(12, 2, 52, 34, 128);
+  picture.Fill(12, 4, 52, 32, 128);
 
   CRect window;
   ASSERT_TRUE(
-      CRenderBezel::FindWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
-  EXPECT_EQ(CRect(12, 2, 52, 34), window);
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+  EXPECT_EQ(CRect(12, 4, 52, 32), window);
 }
 
 TEST(TestRenderBezel, FindsWindowInPaddedRows)
 {
   Picture picture(16);
-  picture.Fill(12, 2, 52, 34, 0);
+  picture.Fill(12, 4, 52, 32, 0);
 
   CRect window;
   ASSERT_TRUE(
-      CRenderBezel::FindWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
-  EXPECT_EQ(CRect(12, 2, 52, 34), window);
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+  EXPECT_EQ(CRect(12, 4, 52, 32), window);
 }
 
 TEST(TestRenderBezel, FindsWindowReachingEdges)
@@ -78,7 +78,7 @@ TEST(TestRenderBezel, FindsWindowReachingEdges)
 
   CRect window;
   ASSERT_TRUE(
-      CRenderBezel::FindWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
   EXPECT_EQ(CRect(20, 0, 44, HEIGHT), window);
 }
 
@@ -88,67 +88,99 @@ TEST(TestRenderBezel, OpaquePictureHasNoWindow)
 
   CRect window;
   EXPECT_FALSE(
-      CRenderBezel::FindWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
 }
 
-TEST(TestRenderBezel, ClearsGlassAndKeepsFrameEdge)
+TEST(TestRenderBezel, CountsSoftEdgeAsWindow)
 {
   Picture picture;
-  picture.Fill(12, 2, 52, 34, 85);
-  picture.Fill(12, 2, 14, 34, 200); // soft edge where the frame meets the window
+  picture.Fill(12, 4, 52, 32, 0);
+  picture.Fill(9, 4, 12, 32, 254); // the frame's soft edge, short of opaque
 
   CRect window;
   ASSERT_TRUE(
-      CRenderBezel::FindWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
-  CRenderBezel::ClearWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window);
-
-  EXPECT_EQ(0, picture.Alpha(WIDTH / 2, HEIGHT / 2));
-  EXPECT_EQ(0, picture.Alpha(50, 3));
-  EXPECT_EQ(200, picture.Alpha(12, 10));
-  EXPECT_EQ(255, picture.Alpha(5, 10));
-  EXPECT_EQ(255, picture.Alpha(30, 1));
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+  EXPECT_EQ(CRect(9, 4, 52, 32), window);
 }
 
-TEST(TestRenderBezel, StepsAsideForWideStretchModes)
+TEST(TestRenderBezel, IgnoresStrayOpaquePixels)
 {
-  EXPECT_TRUE(CRenderBezel::IsShownInStretchMode(STRETCHMODE::Normal));
-  EXPECT_TRUE(CRenderBezel::IsShownInStretchMode(STRETCHMODE::Stretch4x3));
-  EXPECT_TRUE(CRenderBezel::IsShownInStretchMode(STRETCHMODE::Integer));
-  EXPECT_TRUE(CRenderBezel::IsShownInStretchMode(STRETCHMODE::Original));
-  EXPECT_FALSE(CRenderBezel::IsShownInStretchMode(STRETCHMODE::Stretch16x9));
-  EXPECT_FALSE(CRenderBezel::IsShownInStretchMode(STRETCHMODE::Fullscreen));
+  Picture picture;
+  picture.Fill(12, 4, 52, 32, 0);
+  picture.Alpha(20, HEIGHT / 2) = 255;
+  picture.Alpha(40, HEIGHT / 2) = 255;
+  picture.Alpha(41, HEIGHT / 2) = 255;
+
+  CRect window;
+  ASSERT_TRUE(
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+  EXPECT_EQ(CRect(12, 4, 52, 32), window);
+}
+
+TEST(TestRenderBezel, FindsThinFrameAtPictureEdge)
+{
+  Picture picture;
+  picture.Fill(12, 2, 52, 35, 0); // 2 opaque rows above the window, 1 below
+
+  CRect window;
+  ASSERT_TRUE(
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+  EXPECT_EQ(CRect(12, 2, 52, 35), window);
+}
+
+TEST(TestRenderBezel, FindsWindowWithNoFrameAtEdge)
+{
+  Picture picture;
+  picture.Fill(12, 0, 52, HEIGHT, 0);
+  picture.Alpha(WIDTH / 2, 1) = 255; // a stray opaque pixel near the edge, not at it
+
+  CRect window;
+  ASSERT_TRUE(
+      CRenderBezel::FindGameWindow(picture.pixels.data(), WIDTH, HEIGHT, picture.pitch, window));
+  EXPECT_EQ(CRect(12, 0, 52, HEIGHT), window);
 }
 
 TEST(TestRenderBezel, FramesGameOfWindowShape)
 {
   // A console bezel's 4:3 window on a 1080p screen
   const CRect window(259, 18, 1661, 1061);
-  EXPECT_TRUE(CRenderBezel::FramesGame(window, {265, 18, 1656, 1061}, {240, 0, 1680, 1080}));
+  EXPECT_TRUE(CRenderBezel::FramesGame(window, {265, 18, 1656, 1061}));
 }
 
 TEST(TestRenderBezel, FramesWiderGameWithBars)
 {
   // A 3:2 handheld game in a 4:3 window
   const CRect window(260, 2, 1659, 1077);
-  EXPECT_TRUE(CRenderBezel::FramesGame(window, {260, 73, 1659, 1006}, {150, 0, 1770, 1080}));
+  EXPECT_TRUE(CRenderBezel::FramesGame(window, {260, 73, 1659, 1006}));
 }
 
-TEST(TestRenderBezel, SkipsSmallWindow)
+TEST(TestRenderBezel, FramesGameInSmallWindow)
 {
   // A photo of a cabinet, its screen a little over half the screen's height
   const CRect window(707, 182, 1238, 875);
-  EXPECT_FALSE(CRenderBezel::FramesGame(window, {713, 182, 1233, 875}, {555, 0, 1365, 1080}));
+  EXPECT_TRUE(CRenderBezel::FramesGame(window, {713, 182, 1233, 875}));
 }
 
-TEST(TestRenderBezel, SkipsWindowOfWrongShape)
+TEST(TestRenderBezel, FramesGameInWindowOfOtherShape)
 {
   // A game turned on its side, in a window made for it upright
   const CRect window(259, 18, 1661, 1061);
-  EXPECT_FALSE(CRenderBezel::FramesGame(window, {569, 18, 1351, 1061}, {555, 0, 1365, 1080}));
+  EXPECT_TRUE(CRenderBezel::FramesGame(window, {569, 18, 1351, 1061}));
+}
+
+TEST(TestRenderBezel, FramesGameRoundedToWholePixels)
+{
+  const CRect window(259.5f, 18.5f, 1660.5f, 1060.5f);
+  EXPECT_TRUE(CRenderBezel::FramesGame(window, {259, 18, 1661, 1061}));
 }
 
 TEST(TestRenderBezel, SkipsGameLargerThanWindow)
 {
   const CRect window(259, 18, 1661, 1061);
-  EXPECT_FALSE(CRenderBezel::FramesGame(window, {240, 0, 1680, 1080}, {240, 0, 1680, 1080}));
+  EXPECT_FALSE(CRenderBezel::FramesGame(window, {240, 0, 1680, 1080}));
+}
+
+TEST(TestRenderBezel, SkipsEmptyWindow)
+{
+  EXPECT_FALSE(CRenderBezel::FramesGame({}, {240, 0, 1680, 1080}));
 }

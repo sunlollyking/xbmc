@@ -105,20 +105,21 @@ public:
     int64_t m_nSeekResult = 0;
     DWORD m_seekError = 0;
     std::atomic<bool> m_sourcePositionValid{true};
+    std::atomic<bool> m_bReadError{false};
     int64_t m_seekPos = 0;
-    int64_t m_readPos = 0;
+    std::atomic<int64_t> m_readPos{0};
     int64_t m_writePos = 0;
     unsigned m_chunkSize = 0;
-    uint32_t m_writeRate = 0;
-    uint32_t m_writeRateActual = 0;
-    uint32_t m_writeRateLowSpeed = 0;
+    std::atomic<uint32_t> m_writeRate{0};
+    std::atomic<uint32_t> m_writeRateActual{0};
+    std::atomic<uint32_t> m_writeRateLowSpeed{0};
     int64_t m_forwardCacheSize = 0;
     int64_t m_maxForward = 0;
     bool m_bFilling = false;
     std::atomic<int64_t> m_fileSize;
     unsigned int m_flags;
     CCriticalSection m_sync;
-    std::chrono::milliseconds m_processWait{100ms};
+    std::atomic<std::chrono::milliseconds> m_processWait{100ms};
   };
 
 }

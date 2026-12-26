@@ -36,6 +36,7 @@ enum RenderOrder {
 // forward
 class TiXmlElement;
 class CXBMCTinyXML;
+class CXBMCTinyXML2;
 class CVariant;
 
 class COrigin
@@ -122,6 +123,8 @@ public:
   void DynamicResourceAlloc(bool bOnOff) override;
   virtual bool IsDialog() const { return false; }
   virtual bool IsDialogRunning() const { return false; }
+  //! Whether a dialog draws in RenderEx(), which windows are always given
+  virtual bool WantsRenderEx() const { return false; }
   virtual bool IsModalDialog() const { return false; }
   virtual bool IsMediaWindow() const { return false; }
   virtual bool HasListItems() const { return false; }
@@ -214,10 +217,10 @@ protected:
 
   /*!
    \brief Prepare the XML for load
-   \param rootElement the original XML element
+   \param windowXML the original window XML
    \return the prepared XML (resolved includes, constants and expression)
    */
-  virtual std::unique_ptr<TiXmlElement> Prepare(const std::unique_ptr<TiXmlElement>& rootElement);
+  virtual std::unique_ptr<CXBMCTinyXML2> Prepare(const CXBMCTinyXML2& windowXML);
 
   /*!
    \brief Check if window needs a (re)load. The window need to be (re)loaded when window is not loaded or include conditions values were changed
@@ -283,7 +286,7 @@ protected:
   /*! \brief window root xml definition after resolving any skin includes.
     Stored to avoid parsing the XML every time the window is loaded.
    */
-  std::unique_ptr<TiXmlElement> m_windowXMLRootElement;
+  std::unique_ptr<CXBMCTinyXML2> m_windowXML;
 
   bool m_manualRunActions;
 

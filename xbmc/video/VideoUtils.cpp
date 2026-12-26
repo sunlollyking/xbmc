@@ -18,7 +18,8 @@
 #include "filesystem/Directory.h"
 #include "filesystem/File.h"
 #include "filesystem/StackDirectory.h"
-#include "interfaces/AnnouncementManager.h"
+#include "filesystem/VideoDatabaseDirectory.h"
+#include "filesystem/VideoDatabaseDirectory/QueryParams.h"
 #include "media/MediaType.h"
 #include "network/NetworkFileItemClassify.h"
 #include "playlists/PlayListFileItemClassify.h"
@@ -42,6 +43,7 @@
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoScanner.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoLibrary.h"
 
 #include <algorithm>
 #include <array>
@@ -167,17 +169,6 @@ std::string FindTrailer(const CFileItem& item,
     strTrailer = findTrailerFor(discFile);
 
   return strTrailer;
-}
-
-bool HasMovieFolder(CVideoDatabase& database, const std::string& videoPath)
-{
-  // A playlist's path (bluray://.../BDMV/PLAYLIST/) is deeper than its disc's, so would be taken
-  // for a folder below the source's root
-  const std::string path{URIUtils::IsBlurayPath(videoPath) ? URIUtils::GetDiscFile(videoPath)
-                                                           : videoPath};
-  SScanSettings settings;
-  bool foundDirectly{false};
-  return database.GetScraperForPath(path, settings, foundDirectly) && settings.parent_name_root;
 }
 
 std::string GetOpticalMediaPath(const CFileItem& item)
@@ -382,6 +373,25 @@ bool IsPlotHidden(const CVideoInfoTag& tag)
   }
 }
 
+namespace
+{
+bool IsSupported(const CFileItem& item, const char* property)
+{
+  return !item.HasProperty(property) || item.GetProperty(property).asBoolean();
+}
+} // unnamed namespace
+
+bool CanMarkWatched(const CFileItem& item, bool watched)
+{
+  return IsSupported(item, watched ? ITEM::PROPERTY::SUPPORTS_MARK_WATCHED
+                                   : ITEM::PROPERTY::SUPPORTS_MARK_UNWATCHED);
+}
+
+bool CanResetResumePoint(const CFileItem& item)
+{
+  return IsSupported(item, ITEM::PROPERTY::SUPPORTS_RESET_RESUME_POINT);
+}
+
 void SetEpisodeCounts(CFileItem& item, int total, int watched)
 {
   item.SetProperty(ITEM::PROPERTY::TOTAL_EPISODES, total);
@@ -441,20 +451,6 @@ std::optional<std::string> GetNextPartPlayerStateFromBookmark(const CBookmark& b
   return std::string{state};
 }
 
-namespace
-{
-bool GetStackTimes(const std::string& path, std::vector<std::chrono::milliseconds>& times)
-{
-  CVideoDatabase db;
-  if (!db.Open())
-  {
-    CLog::LogF(LOGERROR, "Cannot open VideoDatabase");
-    return false;
-  }
-  return db.GetStackTimes(path, times);
-}
-} // namespace
-
 std::optional<std::tuple<int64_t, unsigned int>> GetStackResumeOffsetAndPartNumber(
     const CFileItem& item)
 {
@@ -477,7 +473,7 @@ std::optional<std::tuple<int64_t, unsigned int>> GetStackResumeOffsetAndPartNumb
       int64_t offset{CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)};
       unsigned int partNumber{1};
       std::vector<std::chrono::milliseconds> times;
-      if (GetStackTimes(path, times))
+      if (LIBRARY::GetStackTimes(path, times))
       {
         // Look backwards through the parts to find the part we are in
         const auto index{std::ranges::distance(
@@ -514,7 +510,7 @@ int64_t GetStackPartResumeOffset(const CFileItem& item, unsigned int partNumber)
       }
 
       std::vector<std::chrono::milliseconds> times;
-      if (GetStackTimes(path, times) && partNumber <= times.size())
+      if (LIBRARY::GetStackTimes(path, times) && partNumber <= times.size())
       {
         offset = 0;
         const int64_t offsetToCheck{CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)};
@@ -543,7 +539,7 @@ int64_t GetStackPartStartOffset(const CFileItem& item, unsigned int partNumber)
     else
     {
       std::vector<std::chrono::milliseconds> times;
-      if (GetStackTimes(path, times) && partNumber <= times.size())
+      if (LIBRARY::GetStackTimes(path, times) && partNumber <= times.size())
         offset = times[partNumber - 2].count();
     }
   }
@@ -599,17 +595,16 @@ ResumeInformation GetItemResumeInformation(const CFileItem& item)
 
 std::shared_ptr<CFileItem> LoadVideoFilesFolderInfo(const CFileItem& folder)
 {
-  CVideoDatabase db;
-  if (!db.Open())
-  {
-    CLog::LogF(LOGERROR, "Cannot open VideoDatabase");
-    return {};
-  }
-
   CFileItemList items;
   XFILE::CDirectory::GetDirectory(folder.GetDynPath(), items, "", XFILE::DIR_FLAG_DEFAULTS);
 
-  db.GetPlayCounts(items.GetPath(), items);
+  if (!LIBRARY::WithDatabase(
+          [&items](CVideoDatabase& db)
+          {
+            db.GetPlayCounts(items.GetPath(), items);
+            return true;
+          }))
+    return {};
 
   std::shared_ptr<CFileItem> loadedItem{std::make_shared<CFileItem>(folder)};
   loadedItem->SetProperty("total", 0);
@@ -637,6 +632,53 @@ std::shared_ptr<CFileItem> LoadVideoFilesFolderInfo(const CFileItem& folder)
     }
   }
   return loadedItem;
+}
+
+std::shared_ptr<CFileItem> UpdateMediaId(const std::shared_ptr<CFileItem>& item,
+                                         int oldDbId,
+                                         int oldShowId /* = -1 */)
+{
+  if (!IsVideoDb(*item) || !item->HasVideoInfoTag())
+    return item;
+
+  const CVideoInfoTag& tag{*item->GetVideoInfoTag()};
+  // the path of a season holds the id of its show and its number
+  const bool isSeason{tag.GetMediaType() == MEDIA::TYPE::SEASON};
+  const int oldId{isSeason ? oldShowId : oldDbId};
+  const int newId{isSeason ? tag.m_iIdShow : tag.m_iDbId};
+  if (oldId <= 0 || newId <= 0 || newId == oldId)
+    return item;
+
+  const auto idOf{[type = tag.GetMediaType()](const std::string& path) -> long
+                  {
+                    XFILE::VIDEODATABASEDIRECTORY::CQueryParams params;
+                    XFILE::CVideoDatabaseDirectory::GetQueryParams(path, params);
+                    if (type == MEDIA::TYPE::MOVIE)
+                      return params.GetMovieId();
+                    if (type == MEDIA::TYPE::TV_SHOW || type == MEDIA::TYPE::SEASON)
+                      return params.GetTvShowId();
+                    if (type == MEDIA::TYPE::EPISODE)
+                      return params.GetEpisodeId();
+                    if (type == MEDIA::TYPE::MUSIC_VIDEO)
+                      return params.GetMVideoId();
+                    return -1;
+                  }};
+
+  // the id's segment is the first whose path carries it, and may carry the file's extension
+  CURL url{item->GetPath()};
+  std::vector<std::string> segments{StringUtils::Split(url.GetFileName(), '/')};
+  std::string path{url.GetWithoutFilename()};
+  for (auto& segment : segments)
+  {
+    path += segment + "/";
+    if (idOf(path) != oldId)
+      continue;
+
+    segment.replace(0, segment.find_first_not_of("0123456789"), std::to_string(newId));
+    url.SetFileName(StringUtils::Join(segments, "/"));
+    return std::make_shared<CFileItem>(*item, url.Get());
+  }
+  return item;
 }
 
 std::string NormaliseEditionName(const std::string& name)
@@ -760,28 +802,14 @@ bool SaveDiscPlaylist(CFileItem& item)
   return true;
 }
 
-namespace
+bool FlagMainTitleToSave(CFileItem& item, const std::string& pathBeforePick)
 {
-void AnnounceFileChange(const std::string& file, const std::string& message, CVariant data)
-{
-  // As JSON-RPC hands out paths elsewhere, without credentials
-  data["file"] = CURL(file).GetWithoutUserDetails();
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Files, message, data);
-}
-} // unnamed namespace
+  // An item already stored as a playlist keeps it, as the user may have chosen it
+  if (URIUtils::IsBlurayPath(pathBeforePick) || !URIUtils::IsBlurayPath(item.GetDynPath()) ||
+      !CanSaveDiscPlaylist(item))
+    return false;
 
-void AnnouncePlayCountChanged(const std::string& file, int playCount)
-{
-  CVariant data;
-  data["playcount"] = playCount;
-  AnnounceFileChange(file, "OnPlayCountChanged", data);
-}
-
-void AnnounceResumePointChanged(const std::string& file, const CBookmark& resumePoint)
-{
-  CVariant data;
-  data["resume"]["position"] = resumePoint.timeInSeconds;
-  data["resume"]["total"] = resumePoint.totalTimeInSeconds;
-  AnnounceFileChange(file, "OnResumePointChanged", data);
+  item.SetProperty(ITEM::PROPERTY::NEW_PLAYLIST_PATH, true);
+  return true;
 }
 } // namespace KODI::VIDEO::UTILS

@@ -2,6 +2,7 @@ set(SOURCES TestGameAgeRatings.cpp
             TestGameArtPath.cpp
             TestGameFileIdentity.cpp
             TestGameFolderGames.cpp
+            TestGameLibraryQuery.cpp
             TestGameLibraryTypes.cpp
             TestGameNameParser.cpp
             TestHighScoreDecoder.cpp

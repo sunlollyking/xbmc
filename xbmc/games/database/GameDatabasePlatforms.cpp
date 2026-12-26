@@ -260,13 +260,9 @@ bool CGameDatabase::GetPlatformsNav(const std::string& baseDir,
   if (!GetPlatforms(platforms, onlyWithGames))
     return false;
 
-  std::string base = baseDir;
-  URIUtils::AddSlashAtEnd(base);
-
   for (const PlatformInfo& platform : platforms)
   {
-    const auto item = std::make_shared<CFileItem>(platform.name);
-    item->SetPath(base + std::to_string(platform.id) + "/");
+    const auto item = std::make_shared<CFileItem>(ChildPath(baseDir, std::to_string(platform.id)), platform.name);
     item->SetFolder(true);
     item->SetLabelPreformatted(true);
     item->SetProperty("platformid", platform.id);

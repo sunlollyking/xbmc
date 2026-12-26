@@ -20,6 +20,7 @@
 #include "utils/HDRCapabilities.h"
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -202,6 +203,12 @@ public:
   // text input interface
   virtual std::string GetClipboardText(void);
 
+  /*!
+   * \brief Whether text is entered with the keyboard of the operating system
+   *        instead of Kodi's keyboard dialog.
+   */
+  virtual bool UseNativeKeyboard() { return false; }
+
   // Display event callback
   virtual void Register(IDispResource *resource) = 0;
   virtual void Unregister(IDispResource *resource) = 0;
@@ -212,6 +219,9 @@ public:
   void DriveRenderLoop();
 
   // winsystem events
+  // Backends that wake on input drain their queue here. MessagePump() runs after input processing.
+  virtual void PumpInputEvents() {}
+  virtual void WaitForEvent(std::chrono::milliseconds timeout);
   virtual bool MessagePump() { return false; }
 
   // Access render system interface
@@ -254,6 +264,13 @@ public:
    *
    */
   virtual bool SetHDR(const VideoPicture* videoPicture) { return false; }
+  /*!
+   * \brief Push updated HDR light metadata (MaxCLL/MaxFALL) to the display without
+   * a mode change. Only meaningful while HDR passthrough is active.
+   */
+  virtual bool RefreshHDRLightMetadata(const VideoPicture* videoPicture) { return false; }
+  /*! \brief True if RefreshHDRLightMetadata() is able to push HDR metadata live */
+  virtual bool SupportsLiveHDRMetadata() const { return false; }
   // UWP refreshes cached HDR state on the UI thread when this is queried.
   virtual bool IsHDRDisplay() { return false; }
   virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }

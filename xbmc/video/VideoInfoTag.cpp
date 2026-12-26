@@ -10,28 +10,74 @@
 
 #include "ServiceBroker.h"
 #include "imagefiles/ImageFileURL.h"
+#include "language/LanguageTag.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/Archive.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/StreamUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
+#include "utils/XBMCTinyXML2.h"
 #include "utils/XMLUtils.h"
 #include "utils/log.h"
 #include "video/VideoManagerTypes.h"
+#include "video/geometry/GeometryPublication.h"
+#include "video/geometry/GeometrySettings.h"
 
 #include <algorithm>
+#include <cmath>
+#include <locale>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace NFO_ROOT = KODI::VIDEO::NFO_ROOT;
 
 namespace
 {
+// Unlike atof, do not interpret malformed positions as a bookmark at the beginning.
+bool ReadEpisodeBookmarkPosition(const TiXmlElement* element, double& position)
+{
+  if (!element || !element->GetText())
+    return false;
+
+  std::istringstream text{element->GetText()};
+  text.imbue(std::locale::classic());
+  double parsed{};
+  if (!(text >> parsed) || !(text >> std::ws).eof() || !std::isfinite(parsed) || parsed < 0.0)
+    return false;
+
+  position = parsed;
+  return true;
+}
+
+/*!
+ * \brief Read the <language> of one stream in an NFO.
+ * \note Text naming no language is read as und, as it is from a container. The warning is the
+ *       only way the author learns that, and how to declare a language Kodi does not know.
+ * \param value The text of the element.
+ * \param streamType The kind of stream it describes, for the warning.
+ * \return The language.
+ */
+KODI::LANGUAGE::CLanguageTag LanguageFromNfo(const std::string& value, std::string_view streamType)
+{
+  std::string text{value};
+  if (StringUtils::Trim(text).empty())
+    return {};
+
+  if (const auto language = KODI::LANGUAGE::CLanguageTag::TryParse(text); language.has_value())
+    return *language;
+
+  CLog::Log(LOGWARNING, "CVideoInfoTag: {} stream: '{}' names no language and is read as und",
+            streamType, value);
+  return KODI::LANGUAGE::CLanguageTag::Undetermined();
+}
+
 /*!
  * \brief Read the <flags> block of one <audio> or <subtitle> stream in an NFO.
  * \param nodeDetail The stream element to read from.
@@ -69,7 +115,7 @@ void CVideoInfoTag::Reset()
   m_strTitle.clear();
   m_strShowTitle.clear();
   m_strOriginalTitle.clear();
-  m_originalLanguage.clear();
+  m_originalLanguage = {};
   m_strSortTitle.clear();
   m_cast.clear();
   m_set.Reset();
@@ -97,7 +143,7 @@ void CVideoInfoTag::Reset()
   m_iEpisode = -1;
   m_iIdUniqueID = -1;
   m_uniqueIDs.clear();
-  m_strDefaultUniqueID = "unknown";
+  m_strDefaultUniqueID = KODI::VIDEO::UNIQUE_ID::UNKNOWN;
   m_iSpecialSortSeason = -1;
   m_iSpecialSortEpisode = -1;
   m_strDefaultRating = "default";
@@ -114,8 +160,10 @@ void CVideoInfoTag::Reset()
   m_showLink.clear();
   m_seasons.clear();
   m_streamDetails.Reset();
+  m_contentGeometry.Set({});
   m_playCount = PLAYCOUNT_NOT_SET;
   m_EpBookmark.Reset();
+  m_EpBookmark.timeInSeconds = -1.0;
   m_EpBookmark.type = CBookmark::EPISODE;
   m_basePath.clear();
   m_parentPathID = -1;
@@ -130,15 +178,21 @@ void CVideoInfoTag::Reset()
   m_coverArt.clear();
 }
 
-bool CVideoInfoTag::Save(TiXmlNode *node, const std::string &tag, bool savePathInfo, const TiXmlElement *additionalNode)
+bool CVideoInfoTag::Save(tinyxml2::XMLNode* node,
+                         const std::string& tag,
+                         bool savePathInfo,
+                         const tinyxml2::XMLElement* additionalNode)
 {
   if (!node) return false;
 
+  tinyxml2::XMLDocument* document = node->GetDocument();
+
   // we start with a <tag> tag
-  TiXmlElement movieElement(tag.c_str());
-  if (tag == "movie" || tag == "tvshow" || tag == "episodedetails" || tag == "musicvideo")
-    movieElement.SetAttribute("version", 0);
-  TiXmlNode *movie = node->InsertEndChild(movieElement);
+  tinyxml2::XMLElement* movieElement = document->NewElement(tag.c_str());
+  if (tag == NFO_ROOT::MOVIE || tag == NFO_ROOT::TV_SHOW || tag == NFO_ROOT::EPISODE ||
+      tag == NFO_ROOT::MUSIC_VIDEO)
+    movieElement->SetAttribute("version", 0);
+  tinyxml2::XMLNode* movie = node->InsertEndChild(movieElement);
 
   if (!movie) return false;
 
@@ -151,48 +205,49 @@ bool CVideoInfoTag::Save(TiXmlNode *node, const std::string &tag, bool savePathI
     XMLUtils::SetString(movie, "sorttitle", m_strSortTitle);
   if (!m_ratings.empty())
   {
-    TiXmlElement ratings("ratings");
+    tinyxml2::XMLElement* ratings = document->NewElement("ratings");
     for (const auto& [name, value] : m_ratings)
     {
-      TiXmlElement rating("rating");
-      rating.SetAttribute("name", name.c_str());
-      XMLUtils::SetFloat(&rating, "value", value.rating);
-      XMLUtils::SetInt(&rating, "votes", value.votes);
-      rating.SetAttribute("max", 10);
+      tinyxml2::XMLElement* rating = document->NewElement("rating");
+      rating->SetAttribute("name", name.c_str());
+      XMLUtils::SetFloat(rating, "value", value.rating);
+      XMLUtils::SetInt(rating, "votes", value.votes);
+      rating->SetAttribute("max", 10);
       if (name == m_strDefaultRating)
-        rating.SetAttribute("default", "true");
-      ratings.InsertEndChild(rating);
+        rating->SetAttribute("default", "true");
+      ratings->InsertEndChild(rating);
     }
     movie->InsertEndChild(ratings);
   }
   XMLUtils::SetInt(movie, "userrating", m_iUserRating);
 
-  if (m_EpBookmark.timeInSeconds > 0)
+  if (HasEpisodeBookmark())
   {
-    TiXmlElement epbookmark("episodebookmark");
-    XMLUtils::SetDouble(&epbookmark, "position", m_EpBookmark.timeInSeconds);
+    tinyxml2::XMLElement* epbookmark = document->NewElement("episodebookmark");
+    XMLUtils::SetDouble(epbookmark, "position", m_EpBookmark.timeInSeconds);
     if (m_EpBookmark.totalTimeInSeconds > 0)
-      XMLUtils::SetDouble(&epbookmark, "total", m_EpBookmark.totalTimeInSeconds);
+      XMLUtils::SetDouble(epbookmark, "total", m_EpBookmark.totalTimeInSeconds);
     if (!m_EpBookmark.playerState.empty())
     {
-      TiXmlElement playerstate("playerstate");
-      CXBMCTinyXML doc;
-      doc.Parse(m_EpBookmark.playerState);
-      playerstate.InsertEndChild(*doc.RootElement());
-      epbookmark.InsertEndChild(playerstate);
+      tinyxml2::XMLElement* playerstate = document->NewElement("playerstate");
+      CXBMCTinyXML2 doc;
+      doc.Parse(m_EpBookmark.playerState, "");
+      if (doc.RootElement())
+        playerstate->InsertEndChild(doc.RootElement()->DeepClone(document));
+      epbookmark->InsertEndChild(playerstate);
     }
     movie->InsertEndChild(epbookmark);
   }
 
   XMLUtils::SetInt(movie, "top250", m_iTop250);
-  if (tag == "episodedetails" || tag == "tvshow")
+  if (tag == NFO_ROOT::EPISODE || tag == NFO_ROOT::TV_SHOW)
   {
     XMLUtils::SetInt(movie, "season", m_iSeason);
     XMLUtils::SetInt(movie, "episode", m_iEpisode);
     XMLUtils::SetInt(movie, "displayseason",m_iSpecialSortSeason);
     XMLUtils::SetInt(movie, "displayepisode",m_iSpecialSortEpisode);
   }
-  if (tag == "musicvideo")
+  if (tag == NFO_ROOT::MUSIC_VIDEO)
   {
     XMLUtils::SetInt(movie, "track", m_iTrack);
     XMLUtils::SetString(movie, "album", m_strAlbum);
@@ -205,20 +260,21 @@ bool CVideoInfoTag::Save(TiXmlNode *node, const std::string &tag, bool savePathI
     XMLUtils::SetInt(movie, "runtime", runtime);
   if (m_strPictureURL.HasData())
   {
-    CXBMCTinyXML doc;
-    doc.Parse(m_strPictureURL.GetData());
-    const TiXmlNode* thumb = doc.FirstChild("thumb");
+    CXBMCTinyXML2 doc;
+    doc.Parse(m_strPictureURL.GetData(), "");
+    const tinyxml2::XMLElement* thumb = doc.FirstChildElement("thumb");
     while (thumb)
     {
-      movie->InsertEndChild(*thumb);
-      thumb = thumb->NextSibling("thumb");
+      movie->InsertEndChild(thumb->DeepClone(document));
+      thumb = thumb->NextSiblingElement("thumb");
     }
   }
   if (!m_fanart.m_xml.empty())
   {
-    CXBMCTinyXML doc;
-    doc.Parse(m_fanart.m_xml);
-    movie->InsertEndChild(*doc.RootElement());
+    CXBMCTinyXML2 doc;
+    doc.Parse(m_fanart.m_xml, "");
+    if (doc.RootElement())
+      movie->InsertEndChild(doc.RootElement()->DeepClone(document));
   }
   XMLUtils::SetString(movie, "mpaa", m_strMPAARating);
   XMLUtils::SetInt(movie, "playcount", GetPlayCount());
@@ -238,10 +294,10 @@ bool CVideoInfoTag::Save(TiXmlNode *node, const std::string &tag, bool savePathI
   }
   if (!m_strEpisodeGuide.empty())
   {
-    CXBMCTinyXML doc;
-    doc.Parse(m_strEpisodeGuide);
+    CXBMCTinyXML2 doc;
+    doc.Parse(m_strEpisodeGuide, "");
     if (doc.RootElement())
-      movie->InsertEndChild(*doc.RootElement());
+      movie->InsertEndChild(doc.RootElement()->DeepClone(document));
     else
       XMLUtils::SetString(movie, "episodeguide", m_strEpisodeGuide);
   }
@@ -249,11 +305,11 @@ bool CVideoInfoTag::Save(TiXmlNode *node, const std::string &tag, bool savePathI
   XMLUtils::SetString(movie, "id", GetUniqueID());
   for (const auto& [type, value] : m_uniqueIDs)
   {
-    TiXmlElement uniqueID("uniqueid");
-    uniqueID.SetAttribute("type", type);
+    tinyxml2::XMLElement* uniqueID = document->NewElement("uniqueid");
+    uniqueID->SetAttribute("type", type.c_str());
     if (type == m_strDefaultUniqueID)
-      uniqueID.SetAttribute("default", "true");
-    uniqueID.InsertEndChild(TiXmlText(value));
+      uniqueID->SetAttribute("default", "true");
+    uniqueID->InsertEndChild(document->NewText(value.c_str()));
 
     movie->InsertEndChild(uniqueID);
   }
@@ -261,13 +317,13 @@ bool CVideoInfoTag::Save(TiXmlNode *node, const std::string &tag, bool savePathI
   XMLUtils::SetStringArray(movie, "country", m_country);
   if (m_set.HasTitle())
   {
-    TiXmlElement set("set");
+    tinyxml2::XMLElement* set = document->NewElement("set");
     // Original title used here (in the movie nfo), as the user defined title will be derived from the MSIF set.nfo
     // This is to ensure that if the movie nfo is used independently then the set name still matches the one from the scraper source
-    XMLUtils::SetString(&set, "name",
+    XMLUtils::SetString(set, "name",
                         m_set.HasOriginalTitle() ? m_set.GetOriginalTitle() : m_set.GetTitle());
     if (m_set.HasOverview())
-      XMLUtils::SetString(&set, "overview", m_set.GetOverview());
+      XMLUtils::SetString(set, "overview", m_set.GetOverview());
     movie->InsertEndChild(set);
   }
   XMLUtils::SetStringArray(movie, "tag", m_tags);
@@ -290,64 +346,68 @@ bool CVideoInfoTag::Save(TiXmlNode *node, const std::string &tag, bool savePathI
   if (m_streamDetails.HasItems())
   {
     // it goes fileinfo/streamdetails/[video|audio|subtitle]
-    TiXmlElement fileinfo("fileinfo");
-    TiXmlElement streamdetails("streamdetails");
+    tinyxml2::XMLElement* fileinfo = document->NewElement("fileinfo");
+    tinyxml2::XMLElement* streamdetails = document->NewElement("streamdetails");
     for (int iStream=1; iStream<=m_streamDetails.GetVideoStreamCount(); iStream++)
     {
-      TiXmlElement stream("video");
-      XMLUtils::SetString(&stream, "codec", m_streamDetails.GetVideoCodec(iStream));
-      XMLUtils::SetFloat(&stream, "aspect", m_streamDetails.GetVideoAspect(iStream));
-      XMLUtils::SetInt(&stream, "width", m_streamDetails.GetVideoWidth(iStream));
-      XMLUtils::SetInt(&stream, "height", m_streamDetails.GetVideoHeight(iStream));
-      XMLUtils::SetInt(&stream, "durationinseconds", m_streamDetails.GetVideoDuration(iStream));
-      XMLUtils::SetString(&stream, "stereomode", m_streamDetails.GetStereoMode(iStream));
-      XMLUtils::SetString(&stream, "language", m_streamDetails.GetVideoLanguage(iStream));
-      XMLUtils::SetString(&stream, "hdrtype", m_streamDetails.GetVideoHdrType(iStream));
-      XMLUtils::SetString(&stream, "hdrdetail", m_streamDetails.GetVideoHdrDetail(iStream));
-      streamdetails.InsertEndChild(stream);
+      tinyxml2::XMLElement* stream = document->NewElement("video");
+      XMLUtils::SetString(stream, "codec", m_streamDetails.GetVideoCodec(iStream));
+      XMLUtils::SetFloat(stream, "aspect", m_streamDetails.GetVideoAspect(iStream));
+      XMLUtils::SetInt(stream, "width", m_streamDetails.GetVideoWidth(iStream));
+      XMLUtils::SetInt(stream, "height", m_streamDetails.GetVideoHeight(iStream));
+      XMLUtils::SetInt(stream, "durationinseconds", m_streamDetails.GetVideoDuration(iStream));
+      XMLUtils::SetString(stream, "stereomode", m_streamDetails.GetStereoMode(iStream));
+      XMLUtils::SetString(stream, "language", m_streamDetails.GetVideoLanguage(iStream).ToString());
+      XMLUtils::SetString(stream, "hdrtype", m_streamDetails.GetVideoHdrType(iStream));
+      XMLUtils::SetString(stream, "hdrdetail", m_streamDetails.GetVideoHdrDetail(iStream));
+      streamdetails->InsertEndChild(stream);
     }
     for (int iStream=1; iStream<=m_streamDetails.GetAudioStreamCount(); iStream++)
     {
-      TiXmlElement stream("audio");
-      XMLUtils::SetString(&stream, "codec", m_streamDetails.GetAudioCodec(iStream));
-      XMLUtils::SetString(&stream, "language", m_streamDetails.GetAudioLanguage(iStream));
-      XMLUtils::SetInt(&stream, "channels", m_streamDetails.GetAudioChannels(iStream));
+      tinyxml2::XMLElement* stream = document->NewElement("audio");
+      XMLUtils::SetString(stream, "codec", m_streamDetails.GetAudioCodec(iStream));
+      XMLUtils::SetString(stream, "language", m_streamDetails.GetAudioLanguage(iStream).ToString());
+      XMLUtils::SetInt(stream, "channels", m_streamDetails.GetAudioChannels(iStream));
       if (m_streamDetails.GetVersion(CStreamDetail::AUDIO, iStream) >=
           CStreamDetail::STREAM_DETAILS_VERSION_FLAGS)
       {
-        TiXmlElement flags("flags");
+        tinyxml2::XMLElement* flags = document->NewElement("flags");
         XMLUtils::SetStringArray(
-            &flags, "flag",
+            flags, "flag",
             CStreamDetails::StreamFlagsToNames(m_streamDetails.GetAudioFlags(iStream)));
-        stream.InsertEndChild(flags);
+        stream->InsertEndChild(flags);
       }
-      streamdetails.InsertEndChild(stream);
+      streamdetails->InsertEndChild(stream);
     }
     for (int iStream=1; iStream<=m_streamDetails.GetSubtitleStreamCount(); iStream++)
     {
-      TiXmlElement stream("subtitle");
-      XMLUtils::SetString(&stream, "language", m_streamDetails.GetSubtitleLanguage(iStream));
+      tinyxml2::XMLElement* stream = document->NewElement("subtitle");
+      XMLUtils::SetString(stream, "language",
+                          m_streamDetails.GetSubtitleLanguage(iStream).ToString());
       if (m_streamDetails.GetVersion(CStreamDetail::SUBTITLE, iStream) >=
           CStreamDetail::STREAM_DETAILS_VERSION_FLAGS)
       {
-        TiXmlElement flags("flags");
+        tinyxml2::XMLElement* flags = document->NewElement("flags");
         XMLUtils::SetStringArray(
-            &flags, "flag",
+            flags, "flag",
             CStreamDetails::StreamFlagsToNames(m_streamDetails.GetSubtitleFlags(iStream)));
-        stream.InsertEndChild(flags);
+        stream->InsertEndChild(flags);
       }
-      streamdetails.InsertEndChild(stream);
+      streamdetails->InsertEndChild(stream);
     }
-    fileinfo.InsertEndChild(streamdetails);
+    fileinfo->InsertEndChild(streamdetails);
     movie->InsertEndChild(fileinfo);
   }  /* if has stream details */
+
+  if (HasContentGeometry())
+    KODI::VIDEO::GEOMETRY::SaveContentGeometryXML(*movie, m_contentGeometry.Get());
 
   // cast
   for (auto it = m_cast.begin(); it != m_cast.end(); ++it)
   {
     // add a <actor> tag
-    TiXmlElement cast("actor");
-    TiXmlNode* actornode = movie->InsertEndChild(cast);
+    tinyxml2::XMLElement* cast = document->NewElement("actor");
+    tinyxml2::XMLNode* actornode = movie->InsertEndChild(cast);
     XMLUtils::SetString(actornode, "name", it->strName);
     XMLUtils::SetString(actornode, "role", it->strRole);
     XMLUtils::SetInt(actornode, "order", it->order);
@@ -358,52 +418,54 @@ bool CVideoInfoTag::Save(TiXmlNode *node, const std::string &tag, bool savePathI
 
   SaveTvShowSeasons(movie);
 
-  TiXmlElement resume("resume");
-  XMLUtils::SetDouble(&resume, "position", m_resumePoint.timeInSeconds);
-  XMLUtils::SetDouble(&resume, "total", m_resumePoint.totalTimeInSeconds);
+  tinyxml2::XMLElement* resume = document->NewElement("resume");
+  XMLUtils::SetDouble(resume, "position", m_resumePoint.timeInSeconds);
+  XMLUtils::SetDouble(resume, "total", m_resumePoint.totalTimeInSeconds);
   if (!m_resumePoint.playerState.empty())
   {
-    TiXmlElement playerstate("playerstate");
-    CXBMCTinyXML doc;
-    doc.Parse(m_resumePoint.playerState);
-    playerstate.InsertEndChild(*doc.RootElement());
-    resume.InsertEndChild(playerstate);
+    tinyxml2::XMLElement* playerstate = document->NewElement("playerstate");
+    CXBMCTinyXML2 doc;
+    doc.Parse(m_resumePoint.playerState, "");
+    if (doc.RootElement())
+      playerstate->InsertEndChild(doc.RootElement()->DeepClone(document));
+    resume->InsertEndChild(playerstate);
   }
   movie->InsertEndChild(resume);
 
   XMLUtils::SetDateTime(movie, "dateadded", m_dateAdded);
 
   {
-    const std::string lang{GetOriginalLanguage()};
+    const std::string& lang{GetOriginalLanguage().ToString()};
 
-    if (!lang.empty() && (tag == "movie" || tag == "tvshow"))
+    if (!lang.empty() && (tag == NFO_ROOT::MOVIE || tag == NFO_ROOT::TV_SHOW))
       XMLUtils::SetString(movie, "originallanguage", lang);
   }
 
   if (additionalNode)
-    movie->InsertEndChild(*additionalNode);
+    movie->InsertEndChild(additionalNode->DeepClone(document));
 
   return true;
 }
 
-bool CVideoInfoTag::SaveTvShowSeasons(TiXmlNode* root) const
+bool CVideoInfoTag::SaveTvShowSeasons(tinyxml2::XMLNode* root) const
 {
+  tinyxml2::XMLDocument* document = root->GetDocument();
   for (const auto& [number, value] : m_seasons)
   {
     if (!value.m_name.empty())
     {
-      TiXmlElement season("namedseason");
-      season.SetAttribute("number", number);
-      season.InsertEndChild(TiXmlText(value.m_name));
+      tinyxml2::XMLElement* season = document->NewElement("namedseason");
+      season->SetAttribute("number", number);
+      season->InsertEndChild(document->NewText(value.m_name.c_str()));
       if (nullptr == root->InsertEndChild(season))
         return false;
     }
 
     if (!value.m_plot.empty())
     {
-      TiXmlElement season("seasonplot");
-      season.SetAttribute("number", number);
-      season.InsertEndChild(TiXmlText(value.m_plot));
+      tinyxml2::XMLElement* season = document->NewElement("seasonplot");
+      season->SetAttribute("number", number);
+      season->InsertEndChild(document->NewText(value.m_plot.c_str()));
       if (nullptr == root->InsertEndChild(season))
         return false;
     }
@@ -445,7 +507,7 @@ void CVideoInfoTag::Merge(CVideoInfoTag& other)
     m_strShowTitle = other.m_strShowTitle;
   if (!other.m_strOriginalTitle.empty())
     m_strOriginalTitle = other.m_strOriginalTitle;
-  if (!other.m_originalLanguage.empty())
+  if (!other.m_originalLanguage.ToString().empty())
     m_originalLanguage = other.m_originalLanguage;
   if (!other.m_strSortTitle.empty())
     m_strSortTitle = other.m_strSortTitle;
@@ -537,10 +599,12 @@ void CVideoInfoTag::Merge(CVideoInfoTag& other)
     m_seasons = other.m_seasons;
   if (other.m_streamDetails.HasItems())
     m_streamDetails = other.m_streamDetails;
+  if (other.HasContentGeometry())
+    m_contentGeometry = other.m_contentGeometry;
   if (other.IsPlayCountSet())
     SetPlayCount(other.GetPlayCount());
 
-  if (other.m_EpBookmark.IsSet())
+  if (other.HasEpisodeBookmark())
     m_EpBookmark = other.m_EpBookmark;
 
   if (!other.m_basePath.empty())
@@ -614,7 +678,7 @@ void CVideoInfoTag::Archive(CArchive& ar)
     ar << m_strMPAARating;
     ar << m_strFileNameAndPath;
     ar << m_strOriginalTitle;
-    ar << m_originalLanguage;
+    ar << m_originalLanguage.ToString();
     ar << m_strEpisodeGuide;
     ar << m_premiered;
     ar << m_bHasPremiered;
@@ -652,6 +716,7 @@ void CVideoInfoTag::Archive(CArchive& ar)
     ar << m_iBookmarkId;
     ar << m_iTrack;
     ar << dynamic_cast<IArchivable&>(m_streamDetails);
+    KODI::VIDEO::GEOMETRY::Archive(ar, m_contentGeometry);
     ar << m_showLink;
     ar << static_cast<int>(m_seasons.size());
     for (const auto& [number, attr] : m_seasons)
@@ -720,7 +785,9 @@ void CVideoInfoTag::Archive(CArchive& ar)
     ar >> m_strMPAARating;
     ar >> m_strFileNameAndPath;
     ar >> m_strOriginalTitle;
-    ar >> m_originalLanguage;
+    std::string originalLanguage;
+    ar >> originalLanguage;
+    m_originalLanguage = KODI::LANGUAGE::CLanguageTag::Parse(originalLanguage);
     ar >> m_strEpisodeGuide;
     ar >> m_premiered;
     ar >> m_bHasPremiered;
@@ -772,6 +839,7 @@ void CVideoInfoTag::Archive(CArchive& ar)
     ar >> m_iBookmarkId;
     ar >> m_iTrack;
     ar >> dynamic_cast<IArchivable&>(m_streamDetails);
+    KODI::VIDEO::GEOMETRY::Archive(ar, m_contentGeometry);
     ar >> m_showLink;
     int namedSeasonSize;
     ar >> namedSeasonSize;
@@ -844,7 +912,7 @@ void CVideoInfoTag::Serialize(CVariant& value) const
   value["mpaa"] = m_strMPAARating;
   value["filenameandpath"] = m_strFileNameAndPath;
   value["originaltitle"] = m_strOriginalTitle;
-  value["originallanguage"] = m_originalLanguage;
+  value["originallanguage"] = m_originalLanguage.ToString();
   value["sorttitle"] = m_strSortTitle;
   value["episodeguide"] = m_strEpisodeGuide;
   value["premiered"] = m_premiered.IsValid() ? m_premiered.GetAsDBDate() : StringUtils::Empty;
@@ -1081,12 +1149,12 @@ void CVideoInfoTag::ToSortable(SortItem& sortable, Field field) const
       else if (field == Field::AUDIO_CODEC)
         sortable[Field::AUDIO_CODEC] = m_streamDetails.GetAudioCodec(idx);
       else
-        sortable[Field::AUDIO_LANGUAGE] = m_streamDetails.GetAudioLanguage(idx);
+        sortable[Field::AUDIO_LANGUAGE] = m_streamDetails.GetAudioLanguage(idx).ToString();
       break;
     }
 
     case Field::SUBTITLE_LANGUAGE:
-      sortable[Field::SUBTITLE_LANGUAGE] = m_streamDetails.GetSubtitleLanguage();
+      sortable[Field::SUBTITLE_LANGUAGE] = m_streamDetails.GetSubtitleLanguage().ToString();
       break;
 
     case Field::IN_PROGRESS:
@@ -1182,6 +1250,11 @@ const std::string& CVideoInfoTag::GetDefaultUniqueID() const
   return m_strDefaultUniqueID;
 }
 
+bool CVideoInfoTag::HasEpisodeBookmark() const
+{
+  return std::isfinite(m_EpBookmark.timeInSeconds) && m_EpBookmark.timeInSeconds >= 0.0;
+}
+
 bool CVideoInfoTag::HasUniqueID() const
 {
   return !m_uniqueIDs.empty();
@@ -1194,9 +1267,9 @@ bool CVideoInfoTag::HasConflictingUniqueID(const CVideoInfoTag& other) const
                              [&other](const auto& id)
                              {
                                const auto it{other.m_uniqueIDs.find(id.first)};
-                               return id.first != "unknown" && !id.second.empty() &&
-                                      it != other.m_uniqueIDs.end() && !it->second.empty() &&
-                                      it->second != id.second;
+                               return id.first != KODI::VIDEO::UNIQUE_ID::UNKNOWN &&
+                                      !id.second.empty() && it != other.m_uniqueIDs.end() &&
+                                      !it->second.empty() && it->second != id.second;
                              });
 }
 
@@ -1280,21 +1353,30 @@ void CVideoInfoTag::ParseNative(const TiXmlElement* movie, bool prioritise)
   }
   XMLUtils::GetInt(movie, "userrating", m_iUserRating);
 
-  const TiXmlElement *epbookmark = movie->FirstChildElement("episodebookmark");
+  const TiXmlElement* epbookmark = movie->FirstChildElement("episodebookmark");
   if (epbookmark)
   {
-    XMLUtils::GetDouble(epbookmark, "position", m_EpBookmark.timeInSeconds);
-    XMLUtils::GetDouble(epbookmark, "total", m_EpBookmark.totalTimeInSeconds);
-    const TiXmlElement *playerstate = epbookmark->FirstChildElement("playerstate");
-    if (playerstate)
+    if (ReadEpisodeBookmarkPosition(epbookmark->FirstChildElement("position"),
+                                    m_EpBookmark.timeInSeconds))
     {
-      const TiXmlElement *value = playerstate->FirstChildElement();
-      if (value)
-        m_EpBookmark.playerState << *value;
+      XMLUtils::GetDouble(epbookmark, "total", m_EpBookmark.totalTimeInSeconds);
+      const TiXmlElement* playerstate = epbookmark->FirstChildElement("playerstate");
+      if (playerstate)
+      {
+        const TiXmlElement* value = playerstate->FirstChildElement();
+        if (value)
+          m_EpBookmark.playerState << *value;
+      }
     }
   }
   else
-    XMLUtils::GetDouble(movie, "epbookmark", m_EpBookmark.timeInSeconds);
+  {
+    // Kodi 16 and earlier exported <epbookmark>0.000000</epbookmark> for every video
+    double position;
+    if (ReadEpisodeBookmarkPosition(movie->FirstChildElement("epbookmark"), position) &&
+        position > 0.0)
+      m_EpBookmark.timeInSeconds = position;
+  }
 
   int max_value = 10;
   const TiXmlElement* urElement = movie->FirstChildElement("userrating");
@@ -1357,7 +1439,7 @@ void CVideoInfoTag::ParseNative(const TiXmlElement* movie, bool prioritise)
         else
           SetUniqueID(uniqueid->FirstChild()->ValueStr());
         bool isDefault;
-        if (m_strDefaultUniqueID == "unknown" &&
+        if (m_strDefaultUniqueID == KODI::VIDEO::UNIQUE_ID::UNKNOWN &&
             (uniqueid->QueryBoolAttribute("default", &isDefault) == TIXML_SUCCESS) && isDefault)
         {
           m_strDefaultUniqueID = value;
@@ -1575,6 +1657,9 @@ void CVideoInfoTag::ParseNative(const TiXmlElement* movie, bool prioritise)
   }
   SetArtist(artist);
 
+  if (const auto record = KODI::VIDEO::GEOMETRY::LoadContentGeometryXML(*movie))
+    m_contentGeometry.Set(*record);
+
   node = movie->FirstChildElement("fileinfo");
   if (node)
   {
@@ -1590,14 +1675,13 @@ void CVideoInfoTag::ParseNative(const TiXmlElement* movie, bool prioritise)
           p->m_strCodec = StringUtils::Trim(value);
 
         if (XMLUtils::GetString(nodeDetail, "language", value))
-          p->m_strLanguage = CLangCodeExpander::AsISO6392B(StringUtils::Trim(value));
+          p->m_language = LanguageFromNfo(value, "audio");
 
         XMLUtils::GetInt(nodeDetail, "channels", p->m_iChannels);
 
         p->m_flags = ParseStreamFlags(nodeDetail);
 
         StringUtils::ToLower(p->m_strCodec);
-        StringUtils::ToLower(p->m_strLanguage);
         p->m_strCodec = StreamUtils::NormalizeAudioCodecName(p->m_strCodec);
         m_streamDetails.AddStream(p);
       }
@@ -1615,7 +1699,7 @@ void CVideoInfoTag::ParseNative(const TiXmlElement* movie, bool prioritise)
         if (XMLUtils::GetString(nodeDetail, "stereomode", value))
           p->m_strStereoMode = StringUtils::Trim(value);
         if (XMLUtils::GetString(nodeDetail, "language", value))
-          p->m_strLanguage = CLangCodeExpander::AsISO6392B(StringUtils::Trim(value));
+          p->m_language = LanguageFromNfo(value, "video");
         if (XMLUtils::GetString(nodeDetail, "hdrtype", value))
           p->m_strHdrType = StringUtils::Trim(value);
         if (XMLUtils::GetString(nodeDetail, "hdrdetail", value))
@@ -1623,7 +1707,6 @@ void CVideoInfoTag::ParseNative(const TiXmlElement* movie, bool prioritise)
 
         StringUtils::ToLower(p->m_strCodec);
         StringUtils::ToLower(p->m_strStereoMode);
-        StringUtils::ToLower(p->m_strLanguage);
         StringUtils::ToLower(p->m_strHdrType);
         m_streamDetails.AddStream(p);
       }
@@ -1632,11 +1715,9 @@ void CVideoInfoTag::ParseNative(const TiXmlElement* movie, bool prioritise)
       {
         auto* p = new CStreamDetailSubtitle();
         if (XMLUtils::GetString(nodeDetail, "language", value))
-          p->m_strLanguage = CLangCodeExpander::AsISO6392B(StringUtils::Trim(value));
+          p->m_language = LanguageFromNfo(value, "subtitle");
 
         p->m_flags = ParseStreamFlags(nodeDetail);
-
-        StringUtils::ToLower(p->m_strLanguage);
         m_streamDetails.AddStream(p);
       }
     }
@@ -1702,9 +1783,8 @@ void CVideoInfoTag::ParseNative(const TiXmlElement* movie, bool prioritise)
 
   XMLUtils::GetDateTime(movie, "dateadded", m_dateAdded);
 
-  if (XMLUtils::GetString(movie, "originallanguage", value) &&
-      !SetOriginalLanguage(value, LanguageTagSource::SOURCE_EXTERNAL))
-    CLog::LogF(LOGWARNING, "<originallanguage> tag value {} is not recognized", value);
+  if (XMLUtils::GetString(movie, "originallanguage", value))
+    SetOriginalLanguage(value);
 }
 
 KODI::MEDIA::TYPE CVideoInfoTag::GetMediaType() const
@@ -1728,6 +1808,35 @@ bool CVideoInfoTag::HasNFOStreamDetails() const
     return false;
 
   return m_streamDetails.GetSources() >= CStreamDetail::NFO;
+}
+
+bool CVideoInfoTag::HasContentGeometry() const
+{
+  return m_contentGeometry.HasReading();
+}
+
+KODI::VIDEO::GEOMETRY::EffectiveGeometry CVideoInfoTag::ResolveContentGeometry() const
+{
+  KODI::VIDEO::GEOMETRY::ContentGeometryRecord record{m_contentGeometry.Get()};
+  if (!record.HasReading())
+    return {};
+
+  const int width{m_streamDetails.GetVideoWidth()};
+  const int height{m_streamDetails.GetVideoHeight()};
+  if (width <= 0 || height <= 0)
+    return {};
+
+  // Neither rotation nor a declaration is applied.
+  KODI::VIDEO::GEOMETRY::GeometryInputs inputs;
+  inputs.stream = KODI::VIDEO::GEOMETRY::MeasuredStreamGeometry(
+      m_streamDetails.GetStereoMode(), static_cast<unsigned int>(width),
+      static_cast<unsigned int>(height), m_streamDetails.GetVideoAspect());
+  inputs.cached.state = KODI::VIDEO::GEOMETRY::StateOf(record);
+  inputs.cached.record = std::move(record);
+  inputs.policy = KODI::VIDEO::GEOMETRY::ContentGeometryPolicyFromSettings();
+  inputs.atRestAspect = KODI::VIDEO::GEOMETRY::ContentGeometryAtRestFromSettings();
+
+  return KODI::VIDEO::GEOMETRY::ResolveEffectiveGeometry(inputs);
 }
 
 bool CVideoInfoTag::IsEmpty() const
@@ -1978,23 +2087,23 @@ void CVideoInfoTag::SetOriginalTitle(std::string originalTitle)
   m_strOriginalTitle = Trim(std::move(originalTitle));
 }
 
-bool CVideoInfoTag::SetOriginalLanguage(std::string language, LanguageTagSource source)
+bool CVideoInfoTag::SetOriginalLanguage(const std::string& language)
 {
-  if (source == LanguageTagSource::SOURCE_INTERNAL)
+  if (language.empty())
   {
-    m_originalLanguage = std::move(language);
+    m_originalLanguage = {};
     return true;
   }
 
-  StringUtils::Trim(language);
-  if (CLangCodeExpander::ConvertToBcp47(language, language))
+  const auto tag = KODI::LANGUAGE::CLanguageTag::TryParse(language);
+  if (!tag.has_value())
   {
-    m_originalLanguage = std::move(language);
-    return true;
+    CLog::Log(LOGWARNING, "CVideoInfoTag: unknown original language '{}'", language);
+    return false;
   }
 
-  CLog::LogF(LOGERROR, "{} is not recognized as a valid language tag or English name", language);
-  return false;
+  m_originalLanguage = *tag;
+  return true;
 }
 
 void CVideoInfoTag::SetEpisodeGuide(std::string episodeGuide)
@@ -2162,7 +2271,7 @@ void CVideoInfoTag::CAssetInfo::Archive(CArchive& ar)
   }
 }
 
-void CVideoInfoTag::CAssetInfo::Save(TiXmlNode* movie) const
+void CVideoInfoTag::CAssetInfo::Save(tinyxml2::XMLNode* movie) const
 {
   XMLUtils::SetString(movie, "videoassettitle", m_title);
   XMLUtils::SetInt(movie, "videoassetid", m_id);

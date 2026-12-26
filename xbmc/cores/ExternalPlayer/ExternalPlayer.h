@@ -10,13 +10,19 @@
 
 #include "FileItem.h"
 #include "cores/IPlayer.h"
+#include "threads/CriticalSection.h"
 #include "threads/Thread.h"
 
+#include <atomic>
 #include <string>
 #include <vector>
 
 class CGUIDialogOK;
-class TiXmlElement;
+
+namespace tinyxml2
+{
+class XMLElement;
+} // namespace tinyxml2
 
 class CExternalPlayer : public IPlayer, public CThread
 {
@@ -25,7 +31,7 @@ public:
 
   explicit CExternalPlayer(IPlayerCallback& callback);
   ~CExternalPlayer() override;
-  bool Initialize(TiXmlElement* pConfig) override;
+  bool Initialize(tinyxml2::XMLElement* pConfig) override;
   bool OpenFile(const CFileItem& file, const CPlayerOptions &options) override;
   bool CloseFile(bool reopen = false) override;
   bool IsPlaying() const override;
@@ -58,10 +64,15 @@ public:
 #endif
 
 private:
-  void GetCustomRegexpReplacers(TiXmlElement *pRootElement, std::vector<std::string>& settings);
+  void GetCustomRegexpReplacers(tinyxml2::XMLElement* pRootElement,
+                                std::vector<std::string>& settings);
   void Process() override;
 
-  bool m_bAbortRequest;
+  void WaitForThread();
+
+  CCriticalSection m_processLock; //!< for the player's process, and a stop while it is launched
+  bool m_runsUntilClosed{false}; //!< The player runs and Kodi can't end it
+  std::atomic<bool> m_bAbortRequest;
   bool m_bIsPlaying;
   std::chrono::time_point<std::chrono::steady_clock> m_playbackStartTime;
   float m_speed;

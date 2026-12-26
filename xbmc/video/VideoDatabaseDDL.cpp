@@ -61,7 +61,7 @@ void CVideoDatabaseDDL::CreateTables(CDatabase& db)
   CLog::Log(LOGINFO, "create settings table");
   db.ExecuteQuery(
       "CREATE TABLE settings ( idFile integer, Deinterlace bool,"
-      "ViewMode integer,ZoomAmount float, PixelRatio float, VerticalShift float, AudioStream "
+      "ViewMode integer, PixelRatio float, VerticalShift float, AudioStream "
       "integer, SubtitleStream integer,"
       "SubtitleDelay float, SubtitlesOn bool, Brightness float, Contrast float, Gamma float,"
       "VolumeAmplification float, AudioDelay float, ResumeTime integer,"
@@ -69,7 +69,8 @@ void CVideoDatabaseDDL::CreateTables(CDatabase& db)
       "ScalingMethod integer, DeinterlaceMode integer, StereoMode integer, StereoInvert bool, "
       "VideoStream integer,"
       "TonemapMethod integer, TonemapParam float, Orientation integer, CenterMixLevel integer, "
-      "Hue float, Saturation float)\n");
+      "Hue float, Saturation float,"
+      "DeclaredAspect float, DeclaredOn text, DetectedWhenDeclared float)\n");
 
   CLog::Log(LOGINFO, "create stacktimes table");
   db.ExecuteQuery("CREATE TABLE stacktimes (idFile integer, times text)\n");
@@ -204,6 +205,16 @@ void CVideoDatabaseDDL::CreateTables(CDatabase& db)
   db.ExecuteQuery(
       "CREATE TABLE videoversion (idFile INTEGER PRIMARY KEY, idMedia INTEGER, media_type "
       "TEXT, itemType INTEGER, idType INTEGER)");
+
+  CreateContentGeometryTable(db);
+}
+
+void CVideoDatabaseDDL::CreateContentGeometryTable(CDatabase& db)
+{
+  CLog::Log(LOGINFO, "create contentgeometry table");
+
+  db.ExecuteQuery("CREATE TABLE contentgeometry (idFile INTEGER PRIMARY KEY, aspects TEXT, "
+                  "algorithmVersion INTEGER, fileSize BIGINT, fileMTime BIGINT)");
 }
 
 void CVideoDatabaseDDL::CreateLinkIndex(CDatabase& db, const std::string& table)
@@ -380,6 +391,7 @@ void CVideoDatabaseDDL::CreateTriggers(CDatabase& db)
                   "DELETE FROM stacktimes WHERE idFile=old.idFile; "
                   "DELETE FROM streamdetails WHERE idFile=old.idFile; "
                   "DELETE FROM videoversion WHERE idFile=old.idFile; "
+                  "DELETE FROM contentgeometry WHERE idFile=old.idFile; "
                   "DELETE FROM art WHERE media_id=old.idFile AND media_type='videoversion'; "
                   "END");
   // The type of an extra other than a built-in one is the name of one extra, so goes with it
@@ -507,6 +519,7 @@ void CVideoDatabaseDDL::CreateViews(CDatabase& db)
   db.ExecuteQuery(tvshowview);
 
   CLog::Log(LOGINFO, "create season_view");
+  // Not built on tvshow_view: SQLite and MySQL compute its counts for every show to read one.
   const std::string seasonview = db.PrepareSQL(
       "CREATE VIEW season_view AS SELECT "
       "  seasons.idSeason AS idSeason,"
@@ -514,21 +527,25 @@ void CVideoDatabaseDDL::CreateViews(CDatabase& db)
       "  seasons.season AS season,"
       "  seasons.name AS name,"
       "  seasons.userrating AS userrating,"
-      "  tvshow_view.strPath AS strPath,"
-      "  tvshow_view.c%02d AS showTitle,"
-      "  tvshow_view.c%02d AS plot,"
-      "  tvshow_view.c%02d AS premiered,"
-      "  tvshow_view.c%02d AS genre,"
-      "  tvshow_view.c%02d AS studio,"
-      "  tvshow_view.c%02d AS mpaa,"
+      "  path.strPath AS strPath,"
+      "  tvshow.c%02d AS showTitle,"
+      "  tvshow.c%02d AS plot,"
+      "  tvshow.c%02d AS premiered,"
+      "  tvshow.c%02d AS genre,"
+      "  tvshow.c%02d AS studio,"
+      "  tvshow.c%02d AS mpaa,"
       "  count(DISTINCT episode.idEpisode) AS episodes,"
       "  count(files.playCount) AS playCount,"
       "  min(episode.c%02d) AS aired, "
       "  count(bookmark.type) AS inProgressCount, "
       "  seasons.plot AS seasonPlot "
       "FROM seasons"
-      "  JOIN tvshow_view ON"
-      "    tvshow_view.idShow = seasons.idShow"
+      "  JOIN tvshow ON"
+      "    tvshow.idShow = seasons.idShow"
+      "  LEFT JOIN tvshowlinkpath_minview ON"
+      "    tvshowlinkpath_minview.idShow = tvshow.idShow"
+      "  LEFT JOIN path ON"
+      "    path.idPath = tvshowlinkpath_minview.idPath"
       "  JOIN episode ON"
       "    episode.idShow = seasons.idShow AND episode.c%02d = seasons.season"
       "  JOIN files ON"
@@ -540,13 +557,13 @@ void CVideoDatabaseDDL::CreateViews(CDatabase& db)
       "         seasons.season,"
       "         seasons.name,"
       "         seasons.userrating,"
-      "         tvshow_view.strPath,"
-      "         tvshow_view.c%02d,"
-      "         tvshow_view.c%02d,"
-      "         tvshow_view.c%02d,"
-      "         tvshow_view.c%02d,"
-      "         tvshow_view.c%02d,"
-      "         tvshow_view.c%02d,"
+      "         path.strPath,"
+      "         tvshow.c%02d,"
+      "         tvshow.c%02d,"
+      "         tvshow.c%02d,"
+      "         tvshow.c%02d,"
+      "         tvshow.c%02d,"
+      "         tvshow.c%02d,"
       "         seasons.plot ",
       VIDEODB_ID_TV_TITLE, VIDEODB_ID_TV_PLOT, VIDEODB_ID_TV_PREMIERED, VIDEODB_ID_TV_GENRE,
       VIDEODB_ID_TV_STUDIOS, VIDEODB_ID_TV_MPAA, VIDEODB_ID_EPISODE_AIRED,

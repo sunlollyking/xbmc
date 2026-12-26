@@ -12,16 +12,24 @@
 #include "filesystem/DirectoryHistory.h"
 #include "filesystem/VirtualDirectory.h"
 #include "guilib/GUIWindow.h"
-#include "playlists/SmartPlayList.h"
 #include "view/GUIViewControl.h"
 
 #include <atomic>
+#include <memory>
+#include <string>
+#include <vector>
 
 class CFileItemList;
 class CGUIViewState;
 enum class SourceType;
+struct LABEL_MASKS;
 
 class TiXmlElement;
+
+namespace KODI::MEDIA
+{
+class CLibraryQuery;
+}
 
 // base class for all media windows
 class CGUIMediaWindow : public CGUIWindow
@@ -159,6 +167,7 @@ protected:
   void OnRenameItem(int iItem);
   bool WaitForNetwork() const;
   bool GetDirectoryItems(CURL& url, CFileItemList& items, bool useDir);
+  void ResendDeferredPathUpdates();
 
   /*! \brief Translate the folder to start in from the given quick path
    \param url the folder the user wants
@@ -208,7 +217,7 @@ protected:
   int m_iLastControl;
   std::string m_startDirectory;
 
-  KODI::PLAYLIST::CSmartPlaylist m_filter;
+  const std::unique_ptr<KODI::MEDIA::CLibraryQuery> m_filter;
   bool m_canFilterAdvanced;
   /*! \brief Contains the path used for filtering (including any active filter)
 
@@ -227,4 +236,7 @@ protected:
   std::string m_libraryFilterNodePath;
   std::string m_libraryFilterDbPath;
   bool m_backgroundLoad = false;
+  // A listing waits in the busy dialog, which handles GUI messages meanwhile
+  bool m_listing = false;
+  std::vector<std::string> m_deferredPathUpdates;
 };

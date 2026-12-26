@@ -426,6 +426,10 @@ static int PlayerControl(const std::vector<std::string>& params)
   }
   else if (paramlow == "bezel")
   {
+    // The current game settings are only filled in once a game is opened
+    if (!appPlayer->IsPlayingGame())
+      return 0;
+
     CGameSettings& gameSettings = CMediaSettings::GetInstance().GetCurrentGameSettings();
     gameSettings.SetBezelEnabled(!gameSettings.BezelEnabled());
 
@@ -854,7 +858,7 @@ static int SubtitleShiftDown(const std::vector<std::string>& params)
 ///     | Partymode(path to .xsp) | Partymode for *.xsp-file               | Partymode for *.xsp-file    |             |
 ///     | ShowVideoMenu           | Shows the DVD/BR menu if available     | none                        |             |
 ///     | FrameAdvance(n) ***     | Advance video by _n_ frames            | none                        | Kodi v18    |
-///     | Bezel                   | Turns game bezels on or off            | none                        | Kodi v22    |
+///     | Bezel                   | Turns game bezels on or off            | none                        | Kodi v23    |
 ///     <br>
 ///     '*' = For these controls\, the PlayerControl built-in function can make use of the 'notify'-parameter. For example: PlayerControl(random\, notify)
 ///     <br>

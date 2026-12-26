@@ -21,6 +21,7 @@
 #include "dialogs/GUIDialogSelect.h"
 #include "dialogs/GUIDialogSmartPlaylistEditor.h"
 #include "dialogs/GUIDialogYesNo.h"
+#include "filesystem/AddonsDirectory.h"
 #include "filesystem/Directory.h"
 #include "filesystem/FileDirectoryFactory.h"
 #include "filesystem/GameDatabaseDirectory.h"
@@ -38,6 +39,7 @@
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
 #include "input/actions/ActionIDs.h"
+#include "interfaces/AnnouncementEvents.h"
 #include "interfaces/AnnouncementManager.h"
 #include "media/MediaLockState.h"
 #include "messaging/ApplicationMessenger.h"
@@ -405,7 +407,8 @@ bool CGUIWindowGames::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
         // The path is copied because opening the editor destroys our items
         const std::string playlist =
             PLAYLIST::IsSmartPlayList(*item) ? item->GetPath() : m_vecItems->GetPath();
-        if (CGUIDialogSmartPlaylistEditor::EditPlaylist(playlist, "games"))
+        if (CGUIDialogSmartPlaylistEditor::EditPlaylist(
+                playlist, CGUIDialogSmartPlaylistEditor::Mode::GAMES))
           Refresh(true);
         return true;
       }
@@ -464,39 +467,39 @@ bool CGUIWindowGames::GetDirectory(const std::string& strDirectory, CFileItemLis
     if (item->IsFolder() || !item->IsFileFolder(FileFolderType::ALWAYS))
       continue;
 
-    const std::string originalPath = item->GetPath();
-
-    // This will turn the item into a file folder as a side effect
-    std::unique_ptr<XFILE::IFileDirectory> pDirectory{
-        XFILE::CFileDirectoryFactory::Create(CURL{originalPath}, item.get())};
+    auto [pDirectory, fileFolder]{XFILE::CFileDirectoryFactory::Create(item->GetURL(), *item)};
     if (pDirectory)
     {
       // Check for empty file folders
       CFileItemList fileFolderItems;
-      if (!pDirectory->GetDirectory(item->GetURL(), fileFolderItems) || fileFolderItems.IsEmpty())
+      const CURL fileFolderUrl{fileFolder ? fileFolder->GetURL() : item->GetURL()};
+      if (!pDirectory->GetDirectory(fileFolderUrl, fileFolderItems) || fileFolderItems.IsEmpty())
       {
         items.Remove(i);
         --i;
         continue;
       }
 
-      // Check if file folder contains games or subfolders
-      if (std::ranges::any_of(fileFolderItems,
+      // Show the file folder if it contains games or subfolders, else keep the regular file
+      if (fileFolder &&
+          std::ranges::any_of(fileFolderItems,
                               [](const CFileItemPtr& fileFolderItem)
                               {
                                 return fileFolderItem->IsFolder() ||
                                        CGameUtils::HasGameExtension(fileFolderItem->GetPath());
                               }))
       {
-        continue;
+        *(items.begin() + i) = std::move(fileFolder);
       }
-
-      // If the file folder contains no games, turn it back into a regular file
-      item->SetFolder(false);
-      item->SetPath(originalPath);
     }
     else
     {
+      if (fileFolder)
+      {
+        item = fileFolder;
+        *(items.begin() + i) = std::move(fileFolder);
+      }
+
       // File folder contains a single file and was collapsed down. Remove it
       // if not a game.
       if (!CGameUtils::HasGameExtension(item->GetPath()))
@@ -582,7 +585,7 @@ std::string CGUIWindowGames::GetStartFolder(const std::string& dir)
 
   if (StringUtils::EqualsNoCase(dir, "plugins") || StringUtils::EqualsNoCase(dir, "addons"))
   {
-    return "addons://sources/game/";
+    return XFILE::CAddonsDirectory::SourcesPathOf(MEDIA::MediaSection::GAMES);
   }
 
   SetupShares();
@@ -640,10 +643,9 @@ void CGUIWindowGames::OnRemoveFromLibrary(int itemNumber)
   if (!db.Open() || !db.DeleteGame(idGame))
     return;
 
-  CVariant data;
-  data["id"] = idGame;
-  data["type"] = "game";
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GameLibrary, "OnRemove", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::GameLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Remove{
+          .type = KODI::MEDIA::TYPE::GAME, .id = idGame}});
 
   Refresh(true);
 }
@@ -677,14 +679,12 @@ void CGUIWindowGames::ChooseVersionAndPlay(int idGame)
 
 bool CGUIWindowGames::PlayGame(const CFileItem& item)
 {
-  CFileItem itemCopy(item);
-
   // Dereference file folders. The check here assumes all "is folder" items
   // passed CanPlay(), e.g. are definitely file folders.
+  CFileItem itemCopy{item.IsFolder() ? CFileItem{item, item.GetURL().GetHostName()} : item};
   if (itemCopy.IsFolder())
   {
     itemCopy.SetFolder(false);
-    itemCopy.SetPath(itemCopy.GetURL().GetHostName());
     itemCopy.GetGameInfoTag();
   }
 

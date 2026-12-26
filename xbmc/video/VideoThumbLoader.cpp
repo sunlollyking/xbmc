@@ -17,6 +17,7 @@
 #include "cores/VideoSettings.h"
 #include "filesystem/Directory.h"
 #include "filesystem/File.h"
+#include "filesystem/IFileTypes.h"
 #include "filesystem/StackDirectory.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/StereoscopicsManager.h"
@@ -24,6 +25,7 @@
 #include "music/MusicDatabase.h"
 #include "music/tags/MusicInfoTag.h"
 #include "network/NetworkFileItemClassify.h"
+#include "playlists/PlayListFileItemClassify.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingUtils.h"
 #include "settings/Settings.h"
@@ -382,6 +384,11 @@ bool CVideoThumbLoader::LoadItemCached(CFileItem* pItem)
             tag.SetDuration(duration);
           pItem->SetInvalid();
         }
+        if (loaded->HasContentGeometry())
+        {
+          pItem->GetVideoInfoTag()->m_contentGeometry = loaded->m_contentGeometry;
+          pItem->SetInvalid();
+        }
       }
       else if (m_videoDatabase->GetStreamDetails(*pItem))
         pItem->SetInvalid();
@@ -561,7 +568,9 @@ bool CVideoThumbLoader::LoadItemLookup(CFileItem* pItem)
       // No tag or no details set, so extract them
       CLog::LogF(LOGDEBUG, "trying to extract filestream details from video file {}",
                  CURL::GetRedacted(pItem->GetPath()));
-      if (CDVDFileInfo::GetFileStreamDetails(pItem))
+      // Uncached: a probe reads a file's headers and a few blocks and closes it again, so a
+      // read-ahead cache would only fetch what it never reads
+      if (CDVDFileInfo::GetFileStreamDetails(pItem, 0, nullptr, XFILE::READ_NO_CACHE))
       {
         CVideoInfoTag* info = pItem->GetVideoInfoTag();
         m_videoDatabase->BeginTransaction();
@@ -656,7 +665,7 @@ bool CVideoThumbLoader::FillLibraryArt(CFileItem &item)
       item.SetArt(artwork);
     database.Close();
   }
-  else if (tag.m_type == "actor" && !tag.m_artist.empty() &&
+  else if (tag.GetMediaType() == MEDIA::TYPE::ACTOR && !tag.m_artist.empty() &&
            item.GetProperty(ITEM::PROPERTY::MUSICVIDEO_MEDIA_TYPE) == NameOf(MEDIA::TYPE::ARTIST))
   {
     // Try to match artist in music db on name, get bio if available and fetch artist art
@@ -670,9 +679,9 @@ bool CVideoThumbLoader::FillLibraryArt(CFileItem &item)
       database.GetArtist(idArtist, artist);
       tag.m_strPlot = artist.strBiography;
       item.SetProperty(ITEM::PROPERTY::ARTIST_MUSICID, idArtist);
+      if (database.GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, artwork))
+        item.SetArt(artwork);
     }
-    if (database.GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, artwork))
-      item.SetArt(artwork);
     database.Close();
   }
 
@@ -697,15 +706,14 @@ bool CVideoThumbLoader::FillLibraryArt(CFileItem &item)
     {
       item.AppendArt(artwork);
     }
-    else if (tag.m_type == "actor" && !tag.m_artist.empty() &&
+    else if (tag.GetMediaType() == MEDIA::TYPE::ACTOR && !tag.m_artist.empty() &&
              item.GetProperty(ITEM::PROPERTY::MUSICVIDEO_MEDIA_TYPE) != NameOf(MEDIA::TYPE::ARTIST))
     {
       // Fallback to music library for actors without art
       //! @todo Is m_artist set other than musicvideo? Remove this fallback if not.
       CMusicDatabase database;
       database.Open();
-      int idArtist = database.GetArtistByName(item.GetLabel());
-      if (database.GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, artwork))
+      if (database.GetArtistArtByName(item.GetLabel(), artwork))
         item.SetArt(artwork);
       database.Close();
     }
@@ -798,7 +806,8 @@ std::string CVideoThumbLoader::GetLocalArt(const CFileItem &item, const std::str
                                        static_cast<int>(CacheBufferMode::ALL)
                                  : false;
 
-  if (item.IsFolder() && (NETWORK::IsStreamedFilesystem(item) || cacheAll))
+  if (item.IsFolder() && !VIDEO::IsVideoDb(item) && !PLAYLIST::IsSmartPlayList(item) &&
+      (NETWORK::IsStreamedFilesystem(item) || cacheAll))
   {
     CFileItemList items; // Dummy list
     CDirectory::GetDirectory(item.GetPath(), items, "", DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_READ_CACHE | DIR_FLAG_NO_FILE_INFO);
@@ -869,14 +878,14 @@ void CVideoThumbLoader::DetectAndAddMissingItemData(CFileItem &item)
       std::string index = std::to_string(i);
       item.SetProperty("AudioChannels." + index, details.GetAudioChannels(i));
       item.SetProperty("AudioCodec."    + index, details.GetAudioCodec(i).c_str());
-      item.SetProperty("AudioLanguage." + index, details.GetAudioLanguage(i).c_str());
+      item.SetProperty("AudioLanguage." + index, details.GetAudioLanguage(i).ToString());
     }
 
     // add subtitle language properties
     for (int i = 1; i <= details.GetSubtitleStreamCount(); i++)
     {
       std::string index = std::to_string(i);
-      item.SetProperty("SubtitleLanguage." + index, details.GetSubtitleLanguage(i).c_str());
+      item.SetProperty("SubtitleLanguage." + index, details.GetSubtitleLanguage(i).ToString());
     }
   }
 

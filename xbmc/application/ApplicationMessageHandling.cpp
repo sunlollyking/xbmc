@@ -39,7 +39,6 @@
 #include "interfaces/AnnouncementManager.h"
 #include "interfaces/builtins/Builtins.h"
 #include "interfaces/generic/ScriptInvocationManager.h"
-#include "interfaces/json-rpc/JSONUtils.h"
 #include "interfaces/python/XBPython.h"
 #include "messaging/ApplicationMessenger.h"
 #include "messaging/ThreadMessage.h"
@@ -70,8 +69,11 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 
 #ifdef TARGET_ANDROID
+#include "windowing/android/WinSystemAndroid.h"
+
 #include "platform/android/activity/XBMCApp.h"
 #endif
 #ifdef TARGET_DARWIN_EMBEDDED
@@ -134,6 +136,16 @@ bool IsAddonWindowOpen()
 
 // resizing a window sends a resize for every step, reload once it settles
 constexpr auto SKIN_RELOAD_DELAY = std::chrono::milliseconds(500);
+
+// Temporary: names the playing player by its streams, from the v14 playlist id, until the
+// playlist rewrite announces playback.
+MEDIA::Streams PlayingStreams(const CFileItem& item)
+{
+  const PLAYLIST::Id id = CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist();
+  if (id == PLAYLIST::Id::TYPE_NONE)
+    return MUSIC::IsAudio(item) ? MEDIA::Streams::Audio : MEDIA::Streams::Video;
+  return PLAYLIST::StreamsFromId(id);
+}
 } // unnamed namespace
 
 CApplicationMessageHandling::CApplicationMessageHandling(CApplication& app)
@@ -171,6 +183,10 @@ void CApplicationMessageHandling::ReloadSkinIfNeeded(void* data)
 
 void CApplicationMessageHandling::ScheduleSkinReload()
 {
+  // the messenger stops with Kodi, so the reload would never run
+  if (m_app.IsStopping())
+    return;
+
   // the timer callback checks again whether the reload is needed
   if (m_skinReloadTimer.IsRunning())
     m_skinReloadTimer.RestartAsync(SKIN_RELOAD_DELAY);
@@ -263,16 +279,24 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
     break;
 
 #ifdef TARGET_ANDROID
+    // Both go by the activity's window when they run, which may have changed since they were sent
     case TMSG_DISPLAY_SETUP:
+    {
+      // The window requests its mode only if the display is on another one
+      CXBMCApp::Get().UpdateDisplayModes();
       // We might come from a refresh rate switch destroying the native window; use the context resolution
-      *static_cast<bool*>(pMsg->lpVoid) =
-          m_app.InitWindow(winSystem->GetGfxContext().GetVideoResolution());
-      m_app.GetComponent<CApplicationPowerHandling>()->SetRenderGUI(true);
+      const bool hasWindow = static_cast<CWinSystemAndroid*>(winSystem)->HasCurrentWindow() ||
+                             m_app.InitWindow(winSystem->GetGfxContext().GetVideoResolution());
+      m_app.GetComponent<CApplicationPowerHandling>()->SetRenderGUI(hasWindow);
       break;
+    }
 
     case TMSG_DISPLAY_DESTROY:
-      *static_cast<bool*>(pMsg->lpVoid) = winSystem->DestroyWindow();
-      m_app.GetComponent<CApplicationPowerHandling>()->SetRenderGUI(false);
+      if (!static_cast<CWinSystemAndroid*>(winSystem)->HasCurrentWindow())
+      {
+        winSystem->DestroyWindow();
+        m_app.GetComponent<CApplicationPowerHandling>()->SetRenderGUI(false);
+      }
       break;
 
     case TMSG_RESUMEAPP:
@@ -382,7 +406,7 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
       CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
 
       // stop playing file
-      if (appPlayer->IsPlayingVideo())
+      if (appPlayer->IsPlayingVideo() || appPlayer->HasNextVideo())
         m_app.StopPlaying();
 
       if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO)
@@ -431,7 +455,7 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
     {
       CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
 
-      if (appPlayer->IsPlayingVideo())
+      if (appPlayer->IsPlayingVideo() || appPlayer->HasNextVideo())
         m_app.StopPlaying();
 
       slideShow.Reset();
@@ -468,8 +492,13 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
     {
       const int profile = pMsg->param1;
       if (profile > INVALID_PROFILE_ID)
-        CServiceBroker::GetSettingsComponent()->GetProfileManager()->LoadProfile(
-            static_cast<unsigned int>(profile));
+      {
+        const auto profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+        // LoadProfile() would stop them while holding the profile lock
+        if (static_cast<size_t>(profile) < profileManager->GetNumberOfProfiles())
+          g_application.StopServiceAddons();
+        profileManager->LoadProfile(static_cast<unsigned int>(profile));
+      }
     }
 
     break;
@@ -548,8 +577,10 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
           CGUIMessage msg(GUI_MSG_PLAYLIST_CHANGED, 0, 0);
           CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
         }
-        // stop the file if it's on dvd (will set the resume point etc)
-        if (m_app.CurrentFileItem().IsOnDVD())
+        // stop the file if it's on dvd (will set the resume point etc), unless another one already
+        // waits to replace it
+        if (m_app.CurrentFileItem().IsOnDVD() &&
+            !m_app.GetComponent<CApplicationPlayer>()->HasNextItem())
           m_app.StopPlaying();
       }
       else if (message.GetParam1() == GUI_MSG_UI_READY)
@@ -634,13 +665,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       CServiceBroker::GetXBPython().OnPlayBackStarted(*m_app.m_itemCurrentFile);
 #endif
 
-      CVariant param;
-      param["player"]["speed"] = 1;
-      param["player"]["playerid"] =
-          static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
-
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPlay",
-                                                         m_app.CurrentFileItemPtr(), param);
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::PlayerEvent{ANNOUNCEMENT::EVENT::PLAYER::Play{
+              m_app.CurrentFileItemPtr(), 1, PlayingStreams(m_app.CurrentFileItem())}});
 
       // we don't want a busy dialog when switching channels
       const auto appPlayer = m_app.GetComponent<CApplicationPlayer>();
@@ -744,10 +771,8 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       pvrManager.OnPlaybackStopped(m_app.CurrentFileItem());
       CServiceBroker::GetFavouritesService().OnPlaybackStopped(m_app.CurrentFileItem());
 
-      CVariant data(CVariant::VariantTypeObject);
-      data["end"] = false;
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnStop",
-                                                         m_app.CurrentFileItemPtr(), data);
+      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::PlayerEvent{
+          ANNOUNCEMENT::EVENT::PLAYER::Stop{m_app.CurrentFileItemPtr(), false, std::nullopt}});
 
       const CPlaycountIncrementedHandler playCountIncrementedHandler{m_app.CurrentFileItem()};
 
@@ -770,10 +795,8 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       pvrManager.OnPlaybackEnded(m_app.CurrentFileItem());
       CServiceBroker::GetFavouritesService().OnPlaybackEnded(m_app.CurrentFileItem());
 
-      CVariant data(CVariant::VariantTypeObject);
-      data["end"] = true;
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnStop",
-                                                         m_app.CurrentFileItemPtr(), data);
+      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::PlayerEvent{
+          ANNOUNCEMENT::EVENT::PLAYER::Stop{m_app.CurrentFileItemPtr(), true, std::nullopt}});
 
       m_app.m_playerEvent.Set();
 
@@ -788,7 +811,7 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
             return true;
 
           // Selection of next part playlist cancelled so create bookmark for next part
-          stackHelper->SetNextPartBookmark(m_app.CurrentFileItem().GetDynPath());
+          stackHelper->SetNextPartBookmark();
         }
       }
 
@@ -802,8 +825,10 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
       if (!isEpgPlaylistItem)
       {
-        if (!CServiceBroker::GetPlaylistPlayer().PlayNext(1, true))
-          m_app.GetComponent<CApplicationPlayer>()->ClosePlayer();
+        // A file that waits for this player to close is opened by PlaybackCleanup()
+        const auto appPlayer{m_app.GetComponent<CApplicationPlayer>()};
+        if (!appPlayer->HasNextItem() && !CServiceBroker::GetPlaylistPlayer().PlayNext(1, true))
+          appPlayer->ClosePlayer();
 
         m_app.PlaybackCleanup();
       }
@@ -825,12 +850,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
     case GUI_MSG_PLAYBACK_AVSTARTED:
     {
-      CVariant param;
-      param["player"]["speed"] = 1;
-      param["player"]["playerid"] =
-          static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnAVStart",
-                                                         m_app.CurrentFileItemPtr(), param);
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::PlayerEvent{ANNOUNCEMENT::EVENT::PLAYER::AVStart{
+              m_app.CurrentFileItemPtr(), PlayingStreams(m_app.CurrentFileItem())}});
       m_app.m_playerEvent.Set();
 #ifdef HAS_PYTHON
       // informs python script currently running playback has started
@@ -847,53 +869,39 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       // (does nothing if python is not loaded)
       CServiceBroker::GetXBPython().OnAVChange();
 #endif
-      CVariant param;
-      param["player"]["speed"] = 1;
-      param["player"]["playerid"] =
-          static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnAVChange",
-                                                         m_app.CurrentFileItemPtr(), param);
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::PlayerEvent{ANNOUNCEMENT::EVENT::PLAYER::AVChange{
+              m_app.CurrentFileItemPtr(), PlayingStreams(m_app.CurrentFileItem())}});
       return true;
     }
 
     case GUI_MSG_PLAYBACK_PAUSED:
     {
-      CVariant param;
-      param["player"]["speed"] = 0;
-      param["player"]["playerid"] =
-          static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPause",
-                                                         m_app.CurrentFileItemPtr(), param);
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::PlayerEvent{ANNOUNCEMENT::EVENT::PLAYER::Pause{
+              m_app.CurrentFileItemPtr(), PlayingStreams(m_app.CurrentFileItem())}});
       return true;
     }
 
     case GUI_MSG_PLAYBACK_RESUMED:
     {
-      CVariant param;
-      param["player"]["speed"] = 1;
-      param["player"]["playerid"] =
-          static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnResume",
-                                                         m_app.CurrentFileItemPtr(), param);
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::PlayerEvent{ANNOUNCEMENT::EVENT::PLAYER::Resume{
+              m_app.CurrentFileItemPtr(), PlayingStreams(m_app.CurrentFileItem())}});
       return true;
     }
 
     case GUI_MSG_PLAYBACK_SEEKED:
     {
-      CVariant param;
       const int64_t iTime = message.GetParam1AsI64();
       const int64_t seekOffset = message.GetParam2AsI64();
-      JSONRPC::CJSONUtils::MillisecondsToTimeObject(static_cast<int>(iTime),
-                                                    param["player"]["time"]);
-      JSONRPC::CJSONUtils::MillisecondsToTimeObject(static_cast<int>(seekOffset),
-                                                    param["player"]["seekoffset"]);
-      param["player"]["playerid"] =
-          static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
       const auto& components = CServiceBroker::GetAppComponents();
       const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-      param["player"]["speed"] = static_cast<int>(appPlayer->GetPlaySpeed());
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnSeek",
-                                                         m_app.CurrentFileItemPtr(), param);
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::PlayerEvent{ANNOUNCEMENT::EVENT::PLAYER::Seek{
+              m_app.CurrentFileItemPtr(), static_cast<int>(appPlayer->GetPlaySpeed()),
+              std::chrono::milliseconds{iTime}, std::chrono::milliseconds{seekOffset},
+              PlayingStreams(m_app.CurrentFileItem())}});
 
       CDataCacheCore::GetInstance().SeekFinished(static_cast<int>(seekOffset));
 
@@ -902,12 +910,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
     case GUI_MSG_PLAYBACK_SPEED_CHANGED:
     {
-      CVariant param;
-      param["player"]["speed"] = message.GetParam1();
-      param["player"]["playerid"] =
-          static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnSpeedChanged",
-                                                         m_app.CurrentFileItemPtr(), param);
+      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::PlayerEvent{
+          ANNOUNCEMENT::EVENT::PLAYER::SpeedChanged{m_app.CurrentFileItemPtr(), message.GetParam1(),
+                                                    PlayingStreams(m_app.CurrentFileItem())}});
 
       return true;
     }

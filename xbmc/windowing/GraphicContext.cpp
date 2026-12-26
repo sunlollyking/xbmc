@@ -25,10 +25,14 @@
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
 #include "utils/log.h"
+#include "windowing/GuiGeometry.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <mutex>
 
+using namespace KODI::WINDOWING;
 using KODI::UTILS::COLOR::Color;
 
 CGraphicContext::CGraphicContext() = default;
@@ -279,9 +283,36 @@ CRect CGraphicContext::StereoCorrection(const CRect &rect) const
 
 void CGraphicContext::SetScissors(const CRect &rect)
 {
-  m_scissors = rect;
-  m_scissors.Intersect(CRect(0,0,(float)m_iScreenWidth, (float)m_iScreenHeight));
-  CServiceBroker::GetRenderSystem()->SetScissors(StereoCorrection(m_scissors));
+  CRect scissors = rect;
+  scissors.Intersect(ClipBounds());
+  SetClip(scissors);
+}
+
+CRect CGraphicContext::ScreenRect() const
+{
+  return {0.0f, 0.0f, static_cast<float>(m_iScreenWidth), static_cast<float>(m_iScreenHeight)};
+}
+
+CRect CGraphicContext::ClipBounds() const
+{
+  // Every window is bounded, the unscaled ones included. The picture lifts the clip explicitly.
+  return ComputeClipBounds(ScreenRect(), GetRasterRect(), GetGuiKeepShapeRect());
+}
+
+float CGraphicContext::RasterAspectInForce() const
+{
+  return ComputeRasterAspectInForce(m_rasterAspect, m_bCalibrating);
+}
+
+bool CGraphicContext::GuiKeepShapeInForce() const
+{
+  return ComputeGuiKeepShape(m_guiKeepShape, m_bFullScreenVideo, m_bCalibrating);
+}
+
+CRect CGraphicContext::ClipToVideo()
+{
+  // The picture is contained by scaling, never by the scissor.
+  return SetClip(ScreenRect());
 }
 
 const CRect &CGraphicContext::GetScissors() const
@@ -299,13 +330,8 @@ const CRect CGraphicContext::GetViewWindow() const
 {
   if (m_bCalibrating || m_bFullScreenVideo)
   {
-    CRect rect;
-    RESOLUTION_INFO info = GetResInfo();
-    rect.x1 = (float)info.Overscan.left;
-    rect.y1 = (float)info.Overscan.top;
-    rect.x2 = (float)info.Overscan.right;
-    rect.y2 = (float)info.Overscan.bottom;
-    return rect;
+    RESOLUTION_INFO adjusted;
+    return ComputeViewWindow(GetResInfo(adjusted), RasterAspectInForce());
   }
   return m_videoRect;
 }
@@ -318,7 +344,80 @@ void CGraphicContext::SetViewWindow(float left, float top, float right, float bo
   m_videoRect.y2 = ScaleFinalYCoord(right, bottom);
 }
 
-void CGraphicContext::SetFullScreenVideo(bool bOnOff)
+bool CGraphicContext::SetGuiContentRect(const CRect& rect)
+{
+  std::unique_lock lock(*this);
+
+  if (rect == m_guiContentRect)
+    return false;
+
+  m_guiContentRect = rect;
+  return true;
+}
+
+void CGraphicContext::SetRasterAspect(float aspect)
+{
+  std::unique_lock lock(*this);
+  m_rasterAspect = aspect;
+}
+
+float CGraphicContext::GetRasterAspect() const
+{
+  return m_rasterAspect;
+}
+
+CRect CGraphicContext::ClipToGui()
+{
+  CRect clip = m_scissors;
+  clip.Intersect(ClipBounds());
+  return SetClip(clip);
+}
+
+CRect CGraphicContext::SetClip(const CRect& rect)
+{
+  const CRect previous = m_scissors;
+  m_scissors = rect;
+
+  auto* const renderSystem = CServiceBroker::GetRenderSystem();
+  if (renderSystem)
+    renderSystem->SetScissors(StereoCorrection(m_scissors));
+
+  return previous;
+}
+
+void CGraphicContext::SetGuiKeepShape(bool keepShape)
+{
+  std::unique_lock lock(*this);
+  m_guiKeepShape = keepShape;
+}
+
+CRect CGraphicContext::GetGuiKeepShapeRect() const
+{
+  if (!GuiKeepShapeInForce())
+    return {};
+  return m_guiRect;
+}
+
+CRect CGraphicContext::GetRasterRect() const
+{
+  const float raster = RasterAspectInForce();
+
+  if (!(raster > 0.0f) || m_Resolution == RES_INVALID)
+    return ScreenRect();
+
+  return ComputeRasterRect(GetResInfo(), raster);
+}
+
+RESOLUTION_INFO CGraphicContext::GetRasterResInfo() const
+{
+  RESOLUTION_INFO info = GetResInfo();
+  const CRect raster = ComputeRasterRect(info, RasterAspectInForce());
+  info.iWidth = static_cast<int>(raster.Width() + 0.5f);
+  info.iHeight = static_cast<int>(raster.Height() + 0.5f);
+  return info;
+}
+
+void CGraphicContext::SetFullScreenVideo(bool bOnOff, CEvent* abortEvent)
 {
   std::unique_lock lock(*this);
 
@@ -352,11 +451,11 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff)
 
     if (allowResolutionChangeOnStop && !bTriggerUpdateRes)
     {
-      SetVideoResolution(targetResolutionOnStop, false);
+      SetVideoResolution(targetResolutionOnStop, false, abortEvent);
     }
   }
   else
-    SetVideoResolution(RES_WINDOW, false);
+    SetVideoResolution(RES_WINDOW, false, abortEvent);
 }
 
 bool CGraphicContext::IsFullScreenVideo() const
@@ -385,11 +484,16 @@ bool CGraphicContext::IsValidResolution(RESOLUTION res)
 }
 
 // call SetVideoResolutionInternal and ensure its done from mainthread
-void CGraphicContext::SetVideoResolution(RESOLUTION res, bool forceUpdate)
+void CGraphicContext::SetVideoResolution(RESOLUTION res, bool forceUpdate, CEvent* abortEvent)
 {
   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
   {
     SetVideoResolutionInternal(res, forceUpdate);
+  }
+  else if (abortEvent)
+  {
+    CServiceBroker::GetAppMessenger()->SendMsgAbortable(TMSG_SETVIDEORESOLUTION, res,
+                                                        forceUpdate ? 1 : 0, nullptr, *abortEvent);
   }
   else
   {
@@ -522,6 +626,13 @@ void CGraphicContext::ApplyVideoResolution(RESOLUTION res)
   // update anyone that relies on sizing information
   RESOLUTION_INFO info_org  = CDisplaySettings::GetInstance().GetResolutionInfo(res);
   CServiceBroker::GetInputManager().SetMouseResolution(info_org.iWidth, info_org.iHeight, 1, 1);
+
+  // Only the windowing system calls this, and the mode it reports is already
+  // applied and on screen. Anything that writes a setting to match it while the
+  // notification is dispatched is recording that, not asking for a change, so
+  // there is nothing for the user to confirm.
+  const CDisplaySettings::CConfirmedChange confirmed;
+
   CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_WINDOW_RESIZE);
 }
 
@@ -670,37 +781,39 @@ const RESOLUTION_INFO CGraphicContext::GetResInfo() const
   return GetResInfo(m_Resolution);
 }
 
+const RESOLUTION_INFO& CGraphicContext::GetResInfo(RESOLUTION_INFO& adjusted) const
+{
+  if (m_stereoMode == RenderStereoMode::SPLIT_HORIZONTAL ||
+      m_stereoMode == RenderStereoMode::SPLIT_VERTICAL)
+  {
+    adjusted = GetResInfo();
+    return adjusted;
+  }
+  return CDisplaySettings::GetInstance().GetResolutionInfo(m_Resolution);
+}
+
 void CGraphicContext::GetGUIScaling(const RESOLUTION_INFO &res, float &scaleX, float &scaleY, TransformMatrix *matrix /* = NULL */)
 {
   if (m_Resolution != RES_INVALID)
   {
-    // calculate necessary scalings
-    RESOLUTION_INFO info = GetResInfo();
-    float fFromWidth  = (float)res.iWidth;
-    float fFromHeight = (float)res.iHeight;
-    auto fToPosX = info.Overscan.left + info.guiInsets.left;
-    auto fToPosY = info.Overscan.top + info.guiInsets.top;
-    auto fToWidth = info.Overscan.right - info.guiInsets.right - fToPosX;
-    auto fToHeight = info.Overscan.bottom - info.guiInsets.bottom - fToPosY;
+    RESOLUTION_INFO adjusted;
+    const RESOLUTION_INFO& info = GetResInfo(adjusted);
+    const float zoomFraction = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+                                   CSettings::SETTING_LOOKANDFEEL_SKINZOOM) *
+                               0.01f;
 
-    float fZoom = (100 + CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_LOOKANDFEEL_SKINZOOM)) * 0.01f;
+    // The hold governs the menus, not the playback overlay, which spans the area in force.
+    const bool keepShape = GuiKeepShapeInForce();
 
-    fZoom -= 1.0f;
-    fToPosX -= fToWidth * fZoom * 0.5f;
-    fToWidth *= fZoom + 1.0f;
+    m_guiRect = ComputeGuiRect(res, info, RasterAspectInForce(), m_guiContentRect, keepShape,
+                               zoomFraction, scaleX, scaleY);
 
-    // adjust for aspect ratio as zoom is given in the vertical direction and we don't
-    // do aspect ratio corrections in the gui code
-    fZoom = fZoom / info.fPixelRatio;
-    fToPosY -= fToHeight * fZoom * 0.5f;
-    fToHeight *= fZoom + 1.0f;
-
-    scaleX = fFromWidth / fToWidth;
-    scaleY = fFromHeight / fToHeight;
     if (matrix)
     {
-      TransformMatrix guiScaler = TransformMatrix::CreateScaler(fToWidth / fFromWidth, fToHeight / fFromHeight, fToHeight / fFromHeight);
-      TransformMatrix guiOffset = TransformMatrix::CreateTranslation(fToPosX, fToPosY);
+      TransformMatrix guiScaler = TransformMatrix::CreateScaler(
+          m_guiRect.Width() / (float)res.iWidth, m_guiRect.Height() / (float)res.iHeight,
+          m_guiRect.Height() / (float)res.iHeight);
+      TransformMatrix guiOffset = TransformMatrix::CreateTranslation(m_guiRect.x1, m_guiRect.y1);
       *matrix = guiOffset * guiScaler;
     }
   }
@@ -995,9 +1108,11 @@ float CGraphicContext::GetFPS() const
 {
   if (m_Resolution != RES_INVALID)
   {
-    RESOLUTION_INFO info = GetResInfo();
-    if (info.fRefreshRate > 0)
-      return info.fRefreshRate;
+    RESOLUTION_INFO adjusted;
+    const float refreshRate =
+        m_fFPSOverride != 0 ? m_fFPSOverride : GetResInfo(adjusted).fRefreshRate;
+    if (refreshRate > 0)
+      return refreshRate;
   }
   return 60.0f;
 }

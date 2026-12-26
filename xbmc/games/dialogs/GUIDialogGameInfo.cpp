@@ -24,6 +24,7 @@
 #include "guilib/GUIMessage.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
+#include "interfaces/AnnouncementEvents.h"
 #include "interfaces/AnnouncementManager.h"
 #include "messaging/ApplicationMessenger.h"
 #include "resources/LocalizeStrings.h"
@@ -96,10 +97,9 @@ std::string Localize(int id)
 //! Lists built from the library, such as rows on the home screen, rebuild on this
 void AnnounceUpdate(int idGame)
 {
-  CVariant data;
-  data["id"] = idGame;
-  data["type"] = "game";
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GameLibrary, "OnUpdate", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::GameLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Update{
+          .type = KODI::MEDIA::TYPE::GAME, .id = idGame}});
 }
 } // namespace
 
