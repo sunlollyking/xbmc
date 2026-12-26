@@ -468,7 +468,16 @@ bool CGUIWindowGames::GetDirectory(const std::string& strDirectory, CFileItemLis
       continue;
 
     auto [pDirectory, fileFolder]{XFILE::CFileDirectoryFactory::Create(item->GetURL(), *item)};
-    if (pDirectory)
+    if (pDirectory && PLAYLIST::IsSmartPlayList(*item))
+    {
+      // Listing a smart playlist runs its query, so it isn't checked for games
+      if (fileFolder)
+      {
+        fileFolder->SetFolder(true);
+        *(items.begin() + i) = std::move(fileFolder);
+      }
+    }
+    else if (pDirectory)
     {
       // Check for empty file folders
       CFileItemList fileFolderItems;
