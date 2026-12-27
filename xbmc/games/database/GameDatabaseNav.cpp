@@ -506,7 +506,7 @@ bool CGameDatabase::GetGamesByWhere(const std::string& baseDir,
     for (const auto& result : results)
     {
       const auto row = static_cast<unsigned int>(result.at(Field::ROW).asInteger());
-      const dbiplus::sql_record* const record = data.at(row);
+      dbiplus::sql_record* const record = data.at(row);
 
       CGameInfoTag game;
       GetDetailsForGame(record, game);
@@ -593,6 +593,9 @@ bool CGameDatabase::GetGamesByWhere(const std::string& baseDir,
       item->SetLabelPreformatted(true);
 
       items.Add(item);
+
+      // A full library is tens of thousands of rows, so each one goes once read
+      dbiplus::sql_record().swap(*record);
     }
 
     m_pDS->close();
