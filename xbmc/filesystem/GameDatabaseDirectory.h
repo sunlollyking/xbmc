@@ -32,6 +32,7 @@ public:
   // Implementation of IDirectory
   bool GetDirectory(const CURL& url, CFileItemList& items) override;
   bool AllowAll() const override { return true; }
+  CacheType GetCacheType(const CURL& url) const override { return CacheType::NEVER; }
   bool Exists(const CURL& url) override;
 
   /*!
