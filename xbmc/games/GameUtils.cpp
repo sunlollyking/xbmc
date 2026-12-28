@@ -754,9 +754,11 @@ void CGameUtils::GetGameClients(const ADDON::VECADDONS& addons,
                             translatedUrl.GetProtocol().empty() ||
                             URIUtils::IsInArchive(translatedUrl.Get());
 
-  // An emulator that boots a folder can take an archive unpacked into one
+  // An emulator that boots a folder can take an archive unpacked into one, but
+  // not just any file inside an archive
   const bool bIsArchive =
-      bIsLocalFile && CFileItem(translatedUrl.Get(), false).IsFileFolder(FileFolderType::ALWAYS);
+      bIsLocalFile && !URIUtils::IsInArchive(translatedUrl.Get()) &&
+      CFileItem(translatedUrl.Get(), false).IsFileFolder(FileFolderType::ALWAYS);
 
   for (auto& addon : addons)
   {
