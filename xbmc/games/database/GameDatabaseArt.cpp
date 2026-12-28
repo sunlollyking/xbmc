@@ -98,6 +98,13 @@ bool CGameDatabase::GetArtForItem(int mediaId, KODI::MEDIA::TYPE mediaType, KODI
   return false;
 }
 
+bool CGameDatabase::IsListingArt(const std::string& type)
+{
+  if (type.empty() || !StringUtils::isasciidigit(type.back()))
+    return true;
+  return type == "box3d" || StringUtils::StartsWith(type, "fanart");
+}
+
 void CGameDatabase::AddDefaultArt(KODI::ART::Artwork& art)
 {
   // A game is sold in a box, so its front is the picture; skins ask for a
@@ -156,7 +163,9 @@ bool CGameDatabase::GetArtForItems(const std::vector<int>& mediaIds,
         continue;
       while (!m_pDS->eof())
       {
-        art[m_pDS->fv(0).get_asInt()][m_pDS->fv(1).get_asString()] = m_pDS->fv(2).get_asString();
+        std::string type = m_pDS->fv(1).get_asString();
+        if (IsListingArt(type))
+          art[m_pDS->fv(0).get_asInt()][std::move(type)] = m_pDS->fv(2).get_asString();
         m_pDS->next();
       }
       m_pDS->close();

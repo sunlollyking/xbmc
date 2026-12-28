@@ -33,3 +33,11 @@ TEST(TestGameArt, SpinesAreAskedForUpright)
   CGameDatabase::StandSpinesUpright(art);
   EXPECT_EQ(art["boxspine"], once);
 }
+
+TEST(TestGameArt, AListingLeavesOutFurtherPicturesOfAKind)
+{
+  for (const char* type : {"boxfront", "screenshot", "box3d", "fanart", "fanart1", "fanart12"})
+    EXPECT_TRUE(CGameDatabase::IsListingArt(type)) << type;
+  for (const char* type : {"boxfront1", "screenshot12", "box3d1", "mix2"})
+    EXPECT_FALSE(CGameDatabase::IsListingArt(type)) << type;
+}

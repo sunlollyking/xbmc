@@ -494,7 +494,8 @@ public:
   /*!
    * \brief Read the art of many items at once, by id
    *
-   * A listing of a full set would otherwise be one query per game.
+   * A listing of a full set would otherwise be one query per game. Leaves out
+   * what IsListingArt() does.
    */
   bool GetArtForItems(const std::vector<int>& mediaIds,
                       KODI::MEDIA::TYPE mediaType,
@@ -502,6 +503,16 @@ public:
 
   //! \brief Let a skin that asks for a thumb or a poster find the box front
   static void AddDefaultArt(KODI::ART::Artwork& art);
+
+  /*!
+   * \brief Whether a listing carries a type of art for its games
+   *
+   * The library keeps every picture of a game, numbered from the second of a
+   * kind on ("boxfront1"). Those are most of its art, and in a listing only a
+   * skin cycling fanart asks for one, so the others are left to the information
+   * dialog, which reads them itself.
+   */
+  static bool IsListingArt(const std::string& type);
 
   //! \brief Ask for a box's spines upright, since some are scanned on their side
   static void StandSpinesUpright(KODI::ART::Artwork& art);
