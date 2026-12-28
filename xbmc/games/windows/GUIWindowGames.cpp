@@ -51,6 +51,7 @@
 #include "settings/MediaSourceSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
@@ -105,7 +106,14 @@ bool CGUIWindowGames::OnMessage(CGUIMessage& message)
     {
       if (m_thumbLoader.IsLoading())
         m_thumbLoader.StopThread();
-      break;
+
+      // Listing a full library takes hundreds of megabytes, which the allocator
+      // keeps after the listing is gone instead of returning it to the system
+      const bool isLarge = m_vecItems->Size() > 5000;
+      const bool handled = CGUIMediaWindow::OnMessage(message);
+      if (isLarge)
+        KODI::MEMORY::TrimHeap();
+      return handled;
     }
     case GUI_MSG_WINDOW_INIT:
     {
