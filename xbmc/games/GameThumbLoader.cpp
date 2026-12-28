@@ -221,7 +221,7 @@ bool CGameThumbLoader::LoadLibraryArt(CFileItem& item)
   bool found = false;
   for (const auto& [type, url] : art)
   {
-    if (!url.empty() && !item.HasArt(type))
+    if (!url.empty() && !item.HasArt(type) && CGameDatabase::IsListingArt(type))
     {
       item.SetArt(type, url);
       found = true;
