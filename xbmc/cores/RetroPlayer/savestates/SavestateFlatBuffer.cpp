@@ -725,8 +725,15 @@ size_t CSavestateFlatBuffer::GetMemorySize() const
   if (!m_memoryDataDecompressed.empty())
     return m_memoryDataDecompressed.size();
 
-  if (m_savestate != nullptr && m_savestate->memory_data())
-    return m_savestate->memory_data()->size();
+  if (m_savestate != nullptr)
+  {
+    // The size once decompressed, which a load asks for before it decompresses
+    if (m_savestate->memory_data_compression() == SAVESTATE::CompressionType_Zstd)
+      return m_savestate->memory_data_uncompressed_size();
+
+    if (m_savestate->memory_data())
+      return m_savestate->memory_data()->size();
+  }
 
   return 0;
 }
