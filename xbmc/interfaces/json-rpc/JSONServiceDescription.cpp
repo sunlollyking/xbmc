@@ -25,6 +25,7 @@
 #include "SettingsOperations.h"
 #include "SystemOperations.h"
 #include "TextureOperations.h"
+#include "GameLibrary.h"
 #include "VideoLibrary.h"
 #include "XBMCOperations.h"
 #include "utils/JSONVariantParser.h"
@@ -206,6 +207,27 @@ JsonRpcMethodMap CJSONServiceDescription::m_methodMaps[] = {
   { "VideoLibrary.SetSourceContent",                CVideoLibrary::SetSourceContent },
   { "VideoLibrary.Export",                          CVideoLibrary::Export },
   { "VideoLibrary.Clean",                           CVideoLibrary::Clean },
+
+// Game Library
+  { "GameLibrary.GetPlatforms",                     CGameLibrary::GetPlatforms },
+  { "GameLibrary.GetPlatformDetails",               CGameLibrary::GetPlatformDetails },
+  { "GameLibrary.GetGames",                         CGameLibrary::GetGames },
+  { "GameLibrary.GetGameDetails",                   CGameLibrary::GetGameDetails },
+  { "GameLibrary.GetGenres",                        CGameLibrary::GetGenres },
+  { "GameLibrary.GetDevelopers",                    CGameLibrary::GetDevelopers },
+  { "GameLibrary.GetPublishers",                    CGameLibrary::GetPublishers },
+  { "GameLibrary.GetCollections",                   CGameLibrary::GetCollections },
+  { "GameLibrary.GetSeries",                        CGameLibrary::GetSeries },
+  { "GameLibrary.GetTags",                          CGameLibrary::GetTags },
+  { "GameLibrary.GetModes",                         CGameLibrary::GetModes },
+  { "GameLibrary.GetCharacters",                    CGameLibrary::GetCharacters },
+  { "GameLibrary.GetYears",                         CGameLibrary::GetYears },
+  { "GameLibrary.GetRegions",                       CGameLibrary::GetRegions },
+  { "GameLibrary.SetGameDetails",                   CGameLibrary::SetGameDetails },
+  { "GameLibrary.RefreshGame",                      CGameLibrary::RefreshGame },
+  { "GameLibrary.RemoveGame",                       CGameLibrary::RemoveGame },
+  { "GameLibrary.Scan",                             CGameLibrary::Scan },
+  { "GameLibrary.Clean",                            CGameLibrary::Clean },
 
 // Addon operations
   { "Addons.GetAddons",                             CAddonsOperations::GetAddons },

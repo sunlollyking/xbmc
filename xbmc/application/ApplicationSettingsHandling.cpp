@@ -63,6 +63,7 @@ void CApplicationSettingsHandling::RegisterSettings()
                                           CSettings::SETTING_SOURCE_VIDEOS,
                                           CSettings::SETTING_SOURCE_MUSIC,
                                           CSettings::SETTING_SOURCE_PICTURES,
+                                          CSettings::SETTING_SOURCE_GAMES,
                                           CSettings::SETTING_VIDEOSCREEN_RASTERASPECT,
                                           CSettings::SETTING_VIDEOSCREEN_GUIKEEPSHAPE,
                                           CSettings::SETTING_VIDEOSCREEN_GUISURROUND,
@@ -257,6 +258,11 @@ void CApplicationSettingsHandling::OnSettingAction(const std::shared_ptr<const C
   }
   else if (settingId == CSettings::SETTING_SOURCE_PICTURES)
     windowManager.ActivateWindow(WINDOW_PICTURES);
+  else if (settingId == CSettings::SETTING_SOURCE_GAMES)
+  {
+    std::vector<std::string> params{"sources://games/", "return"};
+    windowManager.ActivateWindow(WINDOW_GAMES, params);
+  }
 }
 
 bool CApplicationSettingsHandling::OnSettingUpdate(const std::shared_ptr<CSetting>& setting,

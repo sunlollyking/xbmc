@@ -464,6 +464,12 @@ struct AudioLibraryEvent : LibraryEvent
   static constexpr AnnouncementFlag FLAG = AudioLibrary;
 };
 
+struct GameLibraryEvent : LibraryEvent
+{
+  using LibraryEvent::LibraryEvent;
+  static constexpr AnnouncementFlag FLAG = GameLibrary;
+};
+
 //! Whether the event is part of a scan or clean, which announces its own end.
 bool IsTransaction(const LibraryEvent& event);
 
@@ -638,6 +644,7 @@ struct Announcement : std::variant<PlayerEvent,
                                    SystemEvent,
                                    VideoLibraryEvent,
                                    AudioLibraryEvent,
+                                   GameLibraryEvent,
                                    InputEvent,
                                    PVREvent,
                                    InfoEvent,

@@ -12,6 +12,7 @@
 #include "XBDateTime.h"
 #include "dbwrappers/Database.h"
 #include "dbwrappers/DatabaseQueryImpl.h"
+#include "games/library/GameLibraryQuery.h"
 #include "media/LibraryQuery.h"
 #include "media/LibraryQueryReferences.h"
 #include "media/LibraryQueryType.h"
@@ -171,6 +172,20 @@ const auto fields = std::array{
   FieldRow{ "hasversions",       Field::HAS_VIDEO_VERSIONS,         BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        20475 },
   FieldRow{ "hasextras",         Field::HAS_VIDEO_EXTRAS,           BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        20476 },
   FieldRow{ "hdrdetail",         Field::HDR_DETAIL,                 TEXTIN_FIELD,   nullptr,                              false, BROWSE::NOTHING,        20478 },
+  FieldRow{ "platform",          Field::PLATFORM,                   TEXT_FIELD,     nullptr,                              true,  BROWSE::PLATFORMS,      35549 },
+  FieldRow{ "developer",         Field::DEVELOPER,                  TEXT_FIELD,     nullptr,                              true,  BROWSE::DEVELOPERS,     35521 },
+  FieldRow{ "players",           Field::PLAYERS,                    NUMERIC_FIELD,  StringValidation::IsPositiveInteger,  false, BROWSE::NOTHING,        35525 },
+  FieldRow{ "region",            Field::REGION,                     TEXT_FIELD,     nullptr,                              true,  BROWSE::REGIONS,        35524 },
+  FieldRow{ "favourite",         Field::FAVOURITE,                  BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        1036 },
+  FieldRow{ "completed",         Field::COMPLETED,                  BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        35531 },
+  FieldRow{ "hasachievements",   Field::HAS_ACHIEVEMENTS,           BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        35534 },
+  FieldRow{ "coop",              Field::COOP,                       BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        35533 },
+  FieldRow{ "beaten",            Field::BEATEN,                     BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        35712 },
+  FieldRow{ "dropin",            Field::DROP_IN,                    BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        35789 },
+  FieldRow{ "splitscreen",       Field::SPLIT_SCREEN,               BOOLEAN_FIELD,  nullptr,                              false, BROWSE::NOTHING,        35790 },
+  FieldRow{ "agecontent",        Field::AGE_CONTENT,                TEXT_FIELD,     nullptr,                              false, BROWSE::NOTHING,        35791 },
+  FieldRow{ "mode",              Field::GAME_MODE,                  TEXT_FIELD,     nullptr,                              false, BROWSE::NOTHING,        35798 },
+  FieldRow{ "character",         Field::GAME_CHARACTER,             TEXT_FIELD,     nullptr,                              false, BROWSE::NOTHING,        35806 },
 };
 // clang-format on
 
@@ -346,6 +361,22 @@ std::vector<Field> ListFields(LIBRARY_QUERY::TYPE type)
     };
     isVideo = true;
   }
+  if (type == LIBRARY_QUERY::TYPE::GAMES)
+  {
+    fields = {
+        Field::TITLE,      Field::ORIGINAL_TITLE, Field::PLOT,
+        Field::PLATFORM,   Field::GENRE,          Field::YEAR,
+        Field::DEVELOPER,  Field::STUDIO,         Field::SET,
+        Field::TAG,        Field::REGION,         Field::PLAYERS,
+        Field::MPAA,       Field::RATING,         Field::USER_RATING,
+        Field::VOTES,      Field::PLAYCOUNT,      Field::LAST_PLAYED,
+        Field::DATE_ADDED, Field::FILENAME,       Field::PATH,
+        Field::FAVOURITE,  Field::COMPLETED,      Field::HAS_ACHIEVEMENTS,
+        Field::COOP,       Field::TIME,           Field::BEATEN,
+        Field::DROP_IN,    Field::SPLIT_SCREEN,   Field::AGE_CONTENT,
+        Field::GAME_MODE,  Field::GAME_CHARACTER,
+    };
+  }
   if (isVideo)
   {
     fields.insert(fields.end(), {
@@ -427,15 +458,29 @@ std::string CLibraryQueryRule::TranslateOrder(SortBy order)
   return sortOrder;
 }
 
-int CLibraryQueryRule::GetFieldLabel(Field field)
+int CLibraryQueryRule::GetFieldLabel(Field field, std::optional<LIBRARY_QUERY::TYPE> type)
 {
+  // A game's time is the time it has been played, not a running time
+  if (type == LIBRARY_QUERY::TYPE::GAMES && field == Field::TIME)
+    return 35671; // "Time played"
+
   const auto it = std::ranges::find_if(fields, [field](const auto& f) { return field == f.field; });
   return it == fields.end() ? 16018 : it->localizedString;
 }
 
-std::string CLibraryQueryRule::GetLocalizedField(Field field)
+std::string CLibraryQueryRule::GetLocalizedField(Field field,
+                                                 std::optional<LIBRARY_QUERY::TYPE> type)
 {
-  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(GetFieldLabel(field));
+  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
+      GetFieldLabel(field, type));
+}
+
+std::string CLibraryQueryRule::GetLocalizedOrder(SortBy order, LIBRARY_QUERY::TYPE type)
+{
+  if (type == LIBRARY_QUERY::TYPE::GAMES && order == SortBy::TIME)
+    return GetLocalizedField(Field::TIME, type);
+  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
+      SortUtils::GetSortLabel(order));
 }
 
 LIBRARY_QUERY::BROWSE CLibraryQueryRule::BrowseOf(Field field)
@@ -616,6 +661,15 @@ std::vector<SortBy> CLibraryQueryRule::GetOrders(LIBRARY_QUERY::TYPE type)
         SortBy::TIME,   SortBy::RATING, SortBy::USER_RATING, SortBy::STUDIO,    SortBy::DATE_ADDED,
     };
   }
+  else if (type == LIBRARY_QUERY::TYPE::GAMES)
+  {
+    orders = {
+        SortBy::NONE,      SortBy::LABEL,       SortBy::TITLE,      SortBy::YEAR,
+        SortBy::GENRE,     SortBy::STUDIO,      SortBy::RATING,     SortBy::USER_RATING,
+        SortBy::PLAYCOUNT, SortBy::LAST_PLAYED, SortBy::DATE_ADDED, SortBy::FILE,
+        SortBy::PATH,      SortBy::TIME,
+    };
+  }
   orders.push_back(SortBy::RANDOM);
 
   return orders;
@@ -662,6 +716,13 @@ std::vector<LIBRARY_QUERY::GROUP> CLibraryQueryRule::GetGroups(LIBRARY_QUERY::TY
         GROUP::YEAR,    GROUP::DIRECTOR,  GROUP::STUDIO, GROUP::TAG,
     };
   }
+  else if (type == LIBRARY_QUERY::TYPE::GAMES)
+  {
+    groups = {
+        GROUP::DEFAULT, GROUP::NONE,      GROUP::SET,    GROUP::PLATFORM, GROUP::GENRE,
+        GROUP::YEAR,    GROUP::DEVELOPER, GROUP::STUDIO, GROUP::TAG,
+    };
+  }
 
   return groups;
 }
@@ -673,9 +734,9 @@ std::string CLibraryQueryRule::GetLocalizedGroup(LIBRARY_QUERY::GROUP group,
       LIBRARY_QUERY::LabelOf(group, type));
 }
 
-std::string CLibraryQueryRule::GetLocalizedRule() const
+std::string CLibraryQueryRule::GetLocalizedRule(std::optional<LIBRARY_QUERY::TYPE> type) const
 {
-  return StringUtils::Format("{} {} {}", GetLocalizedField(m_field),
+  return StringUtils::Format("{} {} {}", GetLocalizedField(m_field, type),
                              GetLocalizedOperator(m_operator), GetParameter());
 }
 
@@ -736,6 +797,8 @@ std::optional<std::string> CLibraryQueryRule::GetWhereClause(
 std::string CLibraryQueryRule::GetBooleanQuery(const std::string& negate,
                                                const CLibraryQueryContext& context) const
 {
+  if (context.itemType == MEDIA::TYPE::GAME)
+    return GAME::LIBRARY_QUERY::BooleanClause(*this, negate);
   return InMusicDatabase(context.itemType)
              ? MUSIC::LIBRARY_QUERY::BooleanClause(*this, context.itemType, negate)
              : VIDEO::LIBRARY_QUERY::BooleanClause(*this, context.itemType, negate);
@@ -798,7 +861,8 @@ std::optional<std::string> CLibraryQueryRule::FormatWhereClause(
   const MEDIA::TYPE type{context.itemType};
 
   const std::string query{
-      InMusicDatabase(type)
+      type == MEDIA::TYPE::GAME ? GAME::LIBRARY_QUERY::RuleClause(*this, negate, param, parameter)
+      : InMusicDatabase(type)
           ? MUSIC::LIBRARY_QUERY::RuleClause(*this, type, negate, param, parameter,
                                              context.useOriginalDate)
           : VIDEO::LIBRARY_QUERY::RuleClause(*this, type, negate, param, parameter, db)};

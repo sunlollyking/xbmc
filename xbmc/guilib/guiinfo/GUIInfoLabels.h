@@ -550,7 +550,9 @@ constexpr uint32_t LIBRARY_HAS_COMPILATIONS          = 727;
 constexpr uint32_t LIBRARY_IS_SCANNING               = 728;
 constexpr uint32_t LIBRARY_IS_SCANNING_VIDEO         = 729;
 constexpr uint32_t LIBRARY_IS_SCANNING_MUSIC         = 730;
-// unused id 731 to 734
+constexpr uint32_t LIBRARY_HAS_GAMES                 = 731;
+constexpr uint32_t LIBRARY_IS_SCANNING_GAMES         = 732;
+// unused id 733 to 734
 constexpr uint32_t LIBRARY_HAS_ROLE                  = 735;
 constexpr uint32_t LIBRARY_HAS_BOXSETS               = 736;
 constexpr uint32_t LIBRARY_HAS_NODE                  = 737;
@@ -1104,6 +1106,15 @@ constexpr uint32_t LISTITEM_CONTENT_ASPECT_NAME      = LISTITEM_START + 240;
 constexpr uint32_t LISTITEM_CONTENT_ASPECT_COUNT     = LISTITEM_START + 241;
 constexpr uint32_t LISTITEM_CONTENT_ASPECT_SOURCE    = LISTITEM_START + 242;
 constexpr uint32_t LISTITEM_CONTENT_ASPECT_VARIES    = LISTITEM_START + 243;
+constexpr uint32_t LISTITEM_REGION                   = LISTITEM_START + 244;
+constexpr uint32_t LISTITEM_RELEASE_COUNT            = LISTITEM_START + 245;
+constexpr uint32_t LISTITEM_ACHIEVEMENTS_TOTAL       = LISTITEM_START + 246;
+constexpr uint32_t LISTITEM_ACHIEVEMENTS_EARNED      = LISTITEM_START + 247;
+constexpr uint32_t LISTITEM_GAME_CATEGORY            = LISTITEM_START + 248;
+constexpr uint32_t LISTITEM_GAME_CLIENT              = LISTITEM_START + 249;
+constexpr uint32_t LISTITEM_ACHIEVEMENTS_PERCENT     = LISTITEM_START + 250;
+constexpr uint32_t LISTITEM_ACHIEVEMENTS_PROGRESS    = LISTITEM_START + 251;
+constexpr uint32_t LISTITEM_ACHIEVEMENTS_GAME_ID     = LISTITEM_START + 252;
 
 constexpr int      LISTITEM_END                      = LISTITEM_START + 2500;
 

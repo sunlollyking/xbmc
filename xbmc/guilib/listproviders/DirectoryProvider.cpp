@@ -16,6 +16,7 @@
 #include "addons/RepositoryUpdater.h"
 #include "favourites/FavouritesService.h"
 #include "filesystem/Directory.h"
+#include "games/GameUtils.h"
 #include "interfaces/AnnouncementManager.h"
 #include "interfaces/IAnnouncer.h"
 #include "jobs/JobManager.h"
@@ -65,8 +66,8 @@ public:
   explicit CSubscriber(ISubscriberCallback& invalidate) : m_callback(invalidate)
   {
     CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
-        this, ANNOUNCEMENT::VideoLibrary | ANNOUNCEMENT::AudioLibrary | ANNOUNCEMENT::Player |
-                  ANNOUNCEMENT::GUI);
+        this, ANNOUNCEMENT::VideoLibrary | ANNOUNCEMENT::AudioLibrary | ANNOUNCEMENT::GameLibrary |
+                  ANNOUNCEMENT::Player | ANNOUNCEMENT::GUI);
   }
   ~CSubscriber() override { CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this); }
 
@@ -99,6 +100,11 @@ private:
   void OnAudioLibraryEvent(const ANNOUNCEMENT::AudioLibraryEvent& event) override
   {
     OnLibraryEvent(event, Topic::AUDIO_LIBRARY);
+  }
+
+  void OnGameLibraryEvent(const ANNOUNCEMENT::GameLibraryEvent& event) override
+  {
+    OnLibraryEvent(event, Topic::GAME_LIBRARY);
   }
 
   void OnLibraryEvent(const ANNOUNCEMENT::LibraryEvent& event, Topic topic)
@@ -351,6 +357,11 @@ public:
     {
       InitThumbLoader<CPVRThumbLoader>(PVR);
       return m_thumbloaders[PVR];
+    }
+    if (item->HasGameInfoTag())
+    {
+      InitThumbLoader<CProgramThumbLoader>(GAME);
+      return m_thumbloaders[GAME];
     }
     InitThumbLoader<CProgramThumbLoader>(PROGRAM);
     return m_thumbloaders[PROGRAM];
@@ -644,6 +655,9 @@ bool CDirectoryProvider::OnEventPublished(Topic topic /*= Topic::UNSPECIFIED*/)
     case Topic::AUDIO_LIBRARY:
       // We don't need to do anything if there are no fitting items.
       return std::ranges::find(m_itemTypes, InfoTagType::AUDIO) == m_itemTypes.cend();
+    case Topic::GAME_LIBRARY:
+      // We don't need to do anything if there are no fitting items.
+      return std::ranges::find(m_itemTypes, InfoTagType::GAME) == m_itemTypes.cend();
   }
   m_updateState = UpdateState::INVALIDATED;
   return true;
@@ -687,6 +701,11 @@ bool CDirectoryProvider::OnClick(const std::shared_ptr<CGUIListItem>& item)
     if (proc.ProcessDefaultAction())
       return true;
   }
+
+  // A game follows the games library's select action, as it does in the Games window
+  if (targetItem->HasGameInfoTag() && !targetItem->IsFolder() &&
+      KODI::GAME::CGameUtils::OnSelect(targetItem))
+    return true;
 
   // exec the execute string for the original (!) item
   const CFileItem& originalItem{*std::static_pointer_cast<CFileItem>(item)};

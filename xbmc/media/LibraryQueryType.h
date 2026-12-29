@@ -33,17 +33,19 @@ enum class TYPE
   MUSIC_VIDEOS,
   //! Songs and music videos
   MIXED,
+  GAMES,
 };
 
-inline constexpr std::array<TYPE, 8> TYPES{
+inline constexpr std::array<TYPE, 9> TYPES{
     TYPE::SONGS,    TYPE::ALBUMS,   TYPE::ARTISTS,      TYPE::MOVIES,
     TYPE::TV_SHOWS, TYPE::EPISODES, TYPE::MUSIC_VIDEOS, TYPE::MIXED,
+    TYPE::GAMES,
 };
 
 /*!
  * \brief The name a type has in .xsp files and JSON filters, which is also the content name of a
- * list of its items: "songs", "albums", "artists", "movies", "tvshows", "episodes", "musicvideos"
- * or "mixed".
+ * list of its items: "songs", "albums", "artists", "movies", "tvshows", "episodes",
+ * "musicvideos", "mixed" or "games".
  */
 std::string_view NameOf(TYPE type);
 
@@ -126,6 +128,9 @@ enum class BROWSE
   PLAYLISTS,
   //! The folders of the sources
   PATHS,
+  PLATFORMS,
+  DEVELOPERS,
+  REGIONS,
 };
 
 //! \brief What a query lists in place of the items it matches: their genres, their years and so on.
@@ -148,6 +153,8 @@ enum class GROUP
   TAG,
   ORIGINAL_YEAR,
   VIDEO_VERSION,
+  PLATFORM,
+  DEVELOPER,
 };
 
 /*!

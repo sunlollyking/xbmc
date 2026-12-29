@@ -157,7 +157,8 @@ bool CGUIDialogSmartPlaylistEditor::OnMessage(CGUIMessage& message)
             m_mode = Mode::PARTY_VIDEO;
           else
           {
-            m_mode = LIBRARY_QUERY::ListsFrom(m_playlist.GetType(), MediaSection::VIDEO)
+            m_mode = m_playlist.GetType() == LIBRARY_QUERY::TYPE::GAMES ? Mode::GAMES
+                     : LIBRARY_QUERY::ListsFrom(m_playlist.GetType(), MediaSection::VIDEO)
                          ? Mode::VIDEO
                          : Mode::MUSIC;
           }
@@ -344,11 +345,10 @@ void CGUIDialogSmartPlaylistEditor::OnOrder()
   CGUIDialogSelect* dialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
   dialog->Reset();
   for (auto order: orders)
-    dialog->Add(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
-        SortUtils::GetSortLabel(order)));
+    dialog->Add(MEDIA::CLibraryQueryRule::GetLocalizedOrder(order, m_playlist.GetType()));
   dialog->SetHeading(CVariant{ 21429 });
-  dialog->SetSelected(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
-      SortUtils::GetSortLabel(m_playlist.GetOrder())));
+  dialog->SetSelected(
+      MEDIA::CLibraryQueryRule::GetLocalizedOrder(m_playlist.GetOrder(), m_playlist.GetType()));
   dialog->Open();
   int newSelected = dialog->GetSelectedItem();
   if (!dialog->IsConfirmed() || newSelected < 0 || orders[newSelected] == m_playlist.GetOrder())
@@ -471,7 +471,7 @@ void CGUIDialogSmartPlaylistEditor::UpdateButtons()
   for (const auto& rule : m_playlist.GetRules())
   {
     CFileItemPtr item(new CFileItem("", false));
-    item->SetLabel(rule->GetLocalizedRule());
+    item->SetLabel(rule->GetLocalizedRule(m_playlist.GetType()));
     m_ruleLabels->Add(item);
   }
   CFileItemPtr item(new CFileItem("", false));
@@ -492,9 +492,8 @@ void CGUIDialogSmartPlaylistEditor::UpdateButtons()
                        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(21431));
   }
 
-  SET_CONTROL_LABEL2(CONTROL_ORDER_FIELD,
-                     CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
-                         SortUtils::GetSortLabel(m_playlist.GetOrder())));
+  SET_CONTROL_LABEL2(CONTROL_ORDER_FIELD, MEDIA::CLibraryQueryRule::GetLocalizedOrder(
+                                              m_playlist.GetOrder(), m_playlist.GetType()));
   SET_CONTROL_LABEL2(CONTROL_TYPE, GetLocalizedType(m_playlist.GetType()));
 
   // setup groups
@@ -632,6 +631,10 @@ std::vector<LIBRARY_QUERY::TYPE> CGUIDialogSmartPlaylistEditor::GetAllowedTypes(
     allowedTypes.push_back(LIBRARY_QUERY::TYPE::MUSIC_VIDEOS);
     allowedTypes.push_back(LIBRARY_QUERY::TYPE::MIXED);
   }
+  else if (mode == Mode::GAMES)
+  {
+    allowedTypes.push_back(LIBRARY_QUERY::TYPE::GAMES);
+  }
   return allowedTypes;
 }
 
@@ -664,7 +667,7 @@ bool CGUIDialogSmartPlaylistEditor::NewPlaylist(const std::string &type)
 
   editor->m_path = "";
   editor->m_playlist = MEDIA::CLibraryQuery();
-  editor->m_mode = type == "music" ? Mode::MUSIC : type == "video" ? Mode::VIDEO : Mode::NONE;
+  editor->m_mode = type == "music" ? Mode::MUSIC : type == "video" ? Mode::VIDEO : type == "games" ? Mode::GAMES : Mode::NONE;
   editor->Initialize();
   editor->Open();
   return !editor->m_cancelled;

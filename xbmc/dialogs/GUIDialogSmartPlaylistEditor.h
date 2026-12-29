@@ -23,6 +23,7 @@ public:
     NONE,
     MUSIC,
     VIDEO,
+    GAMES,
     PARTY_MUSIC,
     PARTY_VIDEO,
   };

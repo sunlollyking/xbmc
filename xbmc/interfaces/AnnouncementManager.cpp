@@ -54,6 +54,11 @@ void Deliver(IAnnouncer& announcer, const ANNOUNCEMENT::AudioLibraryEvent& event
   announcer.OnAudioLibraryEvent(event);
 }
 
+void Deliver(IAnnouncer& announcer, const ANNOUNCEMENT::GameLibraryEvent& event)
+{
+  announcer.OnGameLibraryEvent(event);
+}
+
 void Deliver(IAnnouncer& announcer, const ANNOUNCEMENT::InputEvent& event)
 {
   announcer.OnInputEvent(event);

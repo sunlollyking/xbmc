@@ -143,6 +143,12 @@ int HeadingOf(BROWSE browse, MEDIA::TYPE itemType)
       const std::optional<LIBRARY_QUERY::TYPE> type{LIBRARY_QUERY::TypeOf(itemType)};
       return type ? LIBRARY_QUERY::LabelOf(*type) : 0;
     }
+    case BROWSE::PLATFORMS:
+      return 35520;
+    case BROWSE::DEVELOPERS:
+      return 35521;
+    case BROWSE::REGIONS:
+      return 35524;
     case BROWSE::SETS:
       return 20434;
     case BROWSE::TAGS:
@@ -336,7 +342,7 @@ void CGUIDialogSmartPlaylistRule::OnField()
   int selected = -1;
   for (auto field = fields.begin(); field != fields.end(); field++)
   {
-    dialog->Add(MEDIA::CLibraryQueryRule::GetLocalizedField(*field));
+    dialog->Add(MEDIA::CLibraryQueryRule::GetLocalizedField(*field, m_type));
     if (*field == m_rule.m_field)
       selected = std::distance(fields.begin(), field);
   }
@@ -386,7 +392,7 @@ void CGUIDialogSmartPlaylistRule::UpdateButtons()
 {
   if (m_rule.m_field == Field::NONE)
     m_rule.m_field = MEDIA::CLibraryQueryRule::GetFields(m_type)[0];
-  SET_CONTROL_LABEL(CONTROL_FIELD, MEDIA::CLibraryQueryRule::GetLocalizedField(m_rule.m_field));
+  SET_CONTROL_LABEL(CONTROL_FIELD, MEDIA::CLibraryQueryRule::GetLocalizedField(m_rule.m_field, m_type));
 
   const CDatabaseQueryRule::FieldType fieldType = m_rule.GetFieldType(m_rule.m_field);
 

@@ -6543,6 +6543,782 @@
     ],
     "returns": "string"
   },
+  "GameLibrary.GetPlatforms": {
+    "type": "method",
+    "description": "Retrieve the platforms with games in the library",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "properties",
+        "$ref": "Game.Fields.Platform"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      },
+      {
+        "name": "all",
+        "type": "boolean",
+        "default": false,
+        "description": "Include platforms that have no games"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "$ref": "Game.Details.Platform"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetPlatformDetails": {
+    "type": "method",
+    "description": "Retrieve details about a platform",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "required": true
+      },
+      {
+        "name": "properties",
+        "$ref": "Game.Fields.Platform"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "platformdetails": {
+          "$ref": "Game.Details.Platform"
+        }
+      }
+    }
+  },
+  "GameLibrary.GetGames": {
+    "type": "method",
+    "description": "Retrieve all games, or the games matching a filter",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "properties",
+        "$ref": "Game.Fields.Game"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      },
+      {
+        "name": "filter",
+        "type": [
+          {
+            "type": "object",
+            "properties": {
+              "platformid": {
+                "$ref": "Library.Id",
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "genreid": {
+                "$ref": "Library.Id",
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "developerid": {
+                "$ref": "Library.Id",
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "publisherid": {
+                "$ref": "Library.Id",
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "collectionid": {
+                "$ref": "Library.Id",
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seriesid": {
+                "$ref": "Library.Id",
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tagid": {
+                "$ref": "Library.Id",
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "year": {
+                "type": "integer",
+                "minimum": 0,
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "players": {
+                "type": "integer",
+                "minimum": 1,
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "region": {
+                "type": "string",
+                "minLength": 1,
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "category": {
+                "type": "string",
+                "minLength": 1,
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "list": {
+                "type": "string",
+                "enum": [
+                  "recentlyadded",
+                  "recentlyplayed",
+                  "popular",
+                  "mostwanted",
+                  "neverplayed",
+                  "favourites",
+                  "beaten",
+                  "completed",
+                  "multiplayer",
+                  "coop",
+                  "couchcoop",
+                  "englishimports",
+                  "achievements",
+                  "inprogress",
+                  "hacks",
+                  "homebrew",
+                  "needsattention"
+                ],
+                "required": true
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit the result, and a filter, to one platform"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "games": {
+          "type": "array",
+          "items": {
+            "$ref": "Game.Details.Game"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetGameDetails": {
+    "type": "method",
+    "description": "Retrieve details about a game, including its releases",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "gameid",
+        "$ref": "Library.Id",
+        "required": true
+      },
+      {
+        "name": "properties",
+        "$ref": "Game.Fields.Game"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "gamedetails": {
+          "$ref": "Game.Details.Game"
+        }
+      }
+    }
+  },
+  "GameLibrary.GetGenres": {
+    "type": "method",
+    "description": "Retrieve the genres in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "genres": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetDevelopers": {
+    "type": "method",
+    "description": "Retrieve the developers in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "developers": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetPublishers": {
+    "type": "method",
+    "description": "Retrieve the publishers in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "publishers": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetCollections": {
+    "type": "method",
+    "description": "Retrieve the collections in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "collections": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetSeries": {
+    "type": "method",
+    "description": "Retrieve the series in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "series": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetTags": {
+    "type": "method",
+    "description": "Retrieve the tags in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetModes": {
+    "type": "method",
+    "description": "Retrieve the game modes in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "modes": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetCharacters": {
+    "type": "method",
+    "description": "Retrieve the characters in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "characters": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetYears": {
+    "type": "method",
+    "description": "Retrieve the years in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "years": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.GetRegions": {
+    "type": "method",
+    "description": "Retrieve the regions in the library, each with its game count",
+    "transport": "Response",
+    "permission": "ReadData",
+    "params": [
+      {
+        "name": "platformid",
+        "$ref": "Library.Id",
+        "description": "Limit to one platform"
+      },
+      {
+        "name": "properties",
+        "$ref": "Library.Fields.Genre"
+      },
+      {
+        "name": "limits",
+        "$ref": "List.Limits"
+      },
+      {
+        "name": "sort",
+        "$ref": "List.Sort"
+      }
+    ],
+    "returns": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "$ref": "List.LimitsReturned",
+          "required": true
+        },
+        "regions": {
+          "type": "array",
+          "items": {
+            "$ref": "Library.Details.Genre"
+          }
+        }
+      }
+    }
+  },
+  "GameLibrary.SetGameDetails": {
+    "type": "method",
+    "description": "Update the given game with the given details",
+    "transport": "Response",
+    "permission": "UpdateData",
+    "params": [
+      {
+        "name": "gameid",
+        "$ref": "Library.Id",
+        "required": true
+      },
+      {
+        "name": "userrating",
+        "$ref": "Optional.Integer"
+      },
+      {
+        "name": "favourite",
+        "$ref": "Optional.Boolean"
+      },
+      {
+        "name": "beaten",
+        "$ref": "Optional.Boolean"
+      },
+      {
+        "name": "completed",
+        "$ref": "Optional.Boolean"
+      },
+      {
+        "name": "defaultreleaseid",
+        "$ref": "Optional.Integer"
+      }
+    ],
+    "returns": "string"
+  },
+  "GameLibrary.RefreshGame": {
+    "type": "method",
+    "description": "Identify and describe a game again",
+    "transport": "Response",
+    "permission": "UpdateData",
+    "params": [
+      {
+        "name": "gameid",
+        "$ref": "Library.Id",
+        "required": true
+      }
+    ],
+    "returns": "string"
+  },
+  "GameLibrary.RemoveGame": {
+    "type": "method",
+    "description": "Removes the given game from the library",
+    "transport": "Response",
+    "permission": "RemoveData",
+    "params": [
+      {
+        "name": "gameid",
+        "$ref": "Library.Id",
+        "required": true
+      }
+    ],
+    "returns": "string"
+  },
+  "GameLibrary.Scan": {
+    "type": "method",
+    "description": "Scans the game sources for new library items",
+    "transport": "Response",
+    "permission": "UpdateData",
+    "params": [
+      {
+        "name": "directory",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "name": "showdialogs",
+        "type": "boolean",
+        "default": true,
+        "description": "Whether or not to show the progress bar or any other GUI dialog"
+      }
+    ],
+    "returns": "string"
+  },
+  "GameLibrary.Clean": {
+    "type": "method",
+    "description": "Cleans the game library from non-existent items",
+    "transport": "Response",
+    "permission": "RemoveData",
+    "params": [
+      {
+        "name": "showdialogs",
+        "type": "boolean",
+        "default": true,
+        "description": "Whether or not to show the progress bar or any other GUI dialog"
+      }
+    ],
+    "returns": "string"
+  },
   "GUI.ActivateWindow": {
     "type": "method",
     "description": "Activates the given window",

@@ -20,6 +20,7 @@
 #include "cores/VideoPlayer/LiveGeometryMonitor.h"
 #ifdef HAVE_LIBBLURAY
 #include "filesystem/BlurayDirectory.h"
+#include "games/GameServices.h"
 #endif
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIMessage.h"
@@ -56,6 +57,8 @@ using namespace std::chrono_literals;
 void CApplicationPlayerCallback::OnPlayBackEnded()
 {
   CLog::LogF(LOGDEBUG, "call");
+
+  CServiceBroker::GetGameServices().EndPlaySession();
 
   CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>()->Clear();
 
@@ -507,6 +510,8 @@ void CApplicationPlayerCallback::OnPlayBackResumed()
 void CApplicationPlayerCallback::OnPlayBackStopped()
 {
   CLog::LogF(LOGDEBUG, "call");
+
+  CServiceBroker::GetGameServices().EndPlaySession();
 
   CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>()->Clear();
 

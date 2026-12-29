@@ -11,6 +11,9 @@
 #include "FileItemList.h"
 #include "MediaSource.h"
 #include "ServiceBroker.h"
+#include "games/database/GameDatabase.h"
+#include "games/library/GameDbUrl.h"
+#include "games/library/GameLibraryQuery.h"
 #include "media/LibraryQuery.h"
 #include "media/LibraryQueryReferences.h"
 #include "music/MusicDatabase.h"
@@ -38,6 +41,7 @@ namespace KODI::MEDIA::LIBRARY_QUERY
 namespace
 {
 // Each library's functions take its own database, so a call on a database picks its library's.
+using GAME::LIBRARY_QUERY::BrowseValues;
 using MUSIC::LIBRARY_QUERY::BrowseValues;
 using MUSIC::LIBRARY_QUERY::ItemsById;
 using VIDEO::LIBRARY_QUERY::BrowseValues;
@@ -45,6 +49,10 @@ using VIDEO::LIBRARY_QUERY::ItemsById;
 
 template<typename DATABASE>
 constexpr bool IS_MUSIC_DATABASE{std::is_same_v<std::remove_cvref_t<DATABASE>, CMusicDatabase>};
+
+template<typename DATABASE>
+constexpr bool IS_GAME_DATABASE{
+    std::is_same_v<std::remove_cvref_t<DATABASE>, GAME::CGameDatabase>};
 
 bool IsMusic(const Source& source)
 {
@@ -95,6 +103,16 @@ auto WithDatabase(const Source& source, USE&& use) -> decltype(use(std::declval<
     if (!db.Open())
     {
       CLog::LogF(LOGERROR, "could not open the music database");
+      return Result{};
+    }
+    return use(db);
+  }
+  if (source.section == MediaSection::GAMES)
+  {
+    GAME::CGameDatabase db;
+    if (!db.Open())
+    {
+      CLog::LogF(LOGERROR, "could not open the games database");
       return Result{};
     }
     return use(db);
@@ -153,6 +171,10 @@ std::optional<MediaSection> LibraryOf(std::string_view path)
   {
     return MediaSection::VIDEO;
   }
+  if (path.starts_with("gamedb://"))
+  {
+    return MediaSection::GAMES;
+  }
   return std::nullopt;
 }
 
@@ -164,6 +186,8 @@ std::unique_ptr<CDbUrl> UrlOf(MediaSection library)
       return std::make_unique<CMusicDbUrl>();
     case MediaSection::VIDEO:
       return std::make_unique<CVideoDbUrl>();
+    case MediaSection::GAMES:
+      return std::make_unique<GAME::CGameDbUrl>();
     default:
       return nullptr;
   }
@@ -177,6 +201,10 @@ std::string ListedContentOf(MediaSection library, const CDbUrl& url)
 
 std::optional<std::string_view> ListingPath(const Source& source, GROUP group)
 {
+  if (source.section == MediaSection::GAMES)
+  {
+    return GAME::LIBRARY_QUERY::ListingPath(group);
+  }
   return IsMusic(source) ? MUSIC::LIBRARY_QUERY::ListingPath(source.itemType, group)
                          : VIDEO::LIBRARY_QUERY::ListingPath(source.itemType, group);
 }
@@ -220,6 +248,8 @@ bool ListItems(const Source& source,
                         // The two databases take the filter and the sort in opposite orders
                         if constexpr (IS_MUSIC_DATABASE<decltype(db)>)
                           return db.GetItems(path, items, sorting, CDatabase::Filter{});
+                        else if constexpr (IS_GAME_DATABASE<decltype(db)>)
+                          return GAME::LIBRARY_QUERY::ListItems(db, path, sorting, items);
                         else
                           return db.GetItems(path, items, CDatabase::Filter{}, sorting);
                       });
@@ -246,8 +276,9 @@ std::optional<std::pair<int, int>> RangeOf(const Source& source,
                                            const std::string& path)
 {
   const std::optional<RangeColumn> range{
-      IsMusic(source) ? MUSIC::LIBRARY_QUERY::RangeColumnOf(field, source.itemType)
-                      : VIDEO::LIBRARY_QUERY::RangeColumnOf(field, source.itemType)};
+      source.section == MediaSection::GAMES ? GAME::LIBRARY_QUERY::RangeColumnOf(field)
+      : IsMusic(source) ? MUSIC::LIBRARY_QUERY::RangeColumnOf(field, source.itemType)
+                        : VIDEO::LIBRARY_QUERY::RangeColumnOf(field, source.itemType)};
   if (!range)
   {
     return std::nullopt;
@@ -324,8 +355,14 @@ std::optional<std::vector<int>> IdsOf(const Source& source,
 
 bool ItemsById(const Source& source, const std::vector<int>& ids, CFileItemList& items)
 {
-  return WithDatabase(source, [&](auto& db) -> bool
-                      { return ItemsById(db, source.itemType, IdList(ids), items); });
+  return WithDatabase(source,
+                      [&](auto& db) -> bool
+                      {
+                        if constexpr (IS_GAME_DATABASE<decltype(db)>)
+                          return false;
+                        else
+                          return ItemsById(db, source.itemType, IdList(ids), items);
+                      });
 }
 
 } // namespace KODI::MEDIA::LIBRARY_QUERY

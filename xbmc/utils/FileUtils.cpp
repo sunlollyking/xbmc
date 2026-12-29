@@ -109,9 +109,13 @@ bool CFileUtils::RenameFile(const std::string &strFile)
 namespace
 {
 //! The paths remote clients may always access, by prefix
-constexpr std::array<std::string_view, 10> ALWAYS_ALLOWED_PREFIXES{
+constexpr std::array<std::string_view, 14> ALWAYS_ALLOWED_PREFIXES{
     "virtualpath://upnproot/",
     "sources://video/",
+    "gamedb://",
+    "library://games/",
+    "sources://games/",
+    "special://gameplaylists",
     KODI::MEDIA::LIBRARY_PATH::VIDEO,
     KODI::MEDIA::LIBRARY_PATH::VIDEO_FLAT,
     KODI::MEDIA::LIBRARY_PATH::MUSIC,
@@ -125,8 +129,9 @@ constexpr std::array<std::string_view, 10> ALWAYS_ALLOWED_PREFIXES{
 
 bool CFileUtils::RemoteAccessAllowed(const std::string &strPath)
 {
-  constexpr std::array sections{MediaSection::PROGRAMS, MediaSection::FILES, MediaSection::VIDEO,
-                                MediaSection::MUSIC, MediaSection::PICTURES};
+  constexpr std::array sections{MediaSection::PROGRAMS, MediaSection::FILES,
+                                MediaSection::VIDEO,    MediaSection::MUSIC,
+                                MediaSection::PICTURES, MediaSection::GAMES};
 
   std::string realPath = URIUtils::GetRealPath(strPath);
   // for rar:// and zip:// paths we need to extract the path to the archive

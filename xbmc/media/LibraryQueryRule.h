@@ -46,7 +46,8 @@ public:
   CLibraryQueryRule();
   ~CLibraryQueryRule() override = default;
 
-  std::string GetLocalizedRule() const;
+  //! \param type the type of the query the rule is of, which some fields are labelled by
+  std::string GetLocalizedRule(std::optional<LIBRARY_QUERY::TYPE> type = {}) const;
 
   //! The rule's values as one text
   std::string GetParameter() const;
@@ -62,8 +63,9 @@ public:
   //! The name a field has in .xsp files and JSON filters
   static std::string GetFieldName(Field field);
   //! The id of the string that labels a field
-  static int GetFieldLabel(Field field);
-  static std::string GetLocalizedField(Field field);
+  static int GetFieldLabel(Field field, std::optional<LIBRARY_QUERY::TYPE> type = {});
+  static std::string GetLocalizedField(Field field, std::optional<LIBRARY_QUERY::TYPE> type = {});
+  static std::string GetLocalizedOrder(SortBy order, LIBRARY_QUERY::TYPE type);
   //! What a field's values are browsed from; NOTHING if they cannot be
   static LIBRARY_QUERY::BROWSE BrowseOf(Field field);
   //! \param type the type of the query grouped, which decides what the performers are called

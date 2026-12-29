@@ -1400,6 +1400,8 @@ namespace
 std::vector<std::string> PlaylistsFoldersOf(KODI::MEDIA::MediaSection section)
 {
   const std::string path = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_SYSTEM_PLAYLISTSPATH);
+  if (section == KODI::MEDIA::MediaSection::GAMES)
+    return {URIUtils::AddFileToFolder(path, CUtil::GAME_PLAYLISTS_FOLDER)};
   return {URIUtils::AddFileToFolder(path, section == KODI::MEDIA::MediaSection::MUSIC
                                               ? CUtil::MUSIC_PLAYLISTS_FOLDER
                                               : CUtil::VIDEO_PLAYLISTS_FOLDER),
@@ -1427,6 +1429,8 @@ std::string CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection section)
       return "special://musicplaylists/";
     case KODI::MEDIA::MediaSection::VIDEO:
       return "special://videoplaylists/";
+    case KODI::MEDIA::MediaSection::GAMES:
+      return "special://gameplaylists/";
     default:
       return {};
   }
@@ -1441,6 +1445,8 @@ bool CUtil::IsPlaylistsPath(const std::string& path, KODI::MEDIA::MediaSection s
     return true;
   return URIUtils::PathEquals(path, section == KODI::MEDIA::MediaSection::MUSIC
                                         ? MusicPlaylistsLocation()
+                                    : section == KODI::MEDIA::MediaSection::GAMES
+                                        ? GamePlaylistsLocation()
                                         : VideoPlaylistsLocation());
 }
 
@@ -1459,6 +1465,14 @@ bool CUtil::IsInPlaylistsFolder(const std::string& path, KODI::MEDIA::MediaSecti
     return false;
   return std::ranges::any_of(PlaylistsFoldersOf(section), [&path](const std::string& folder)
                              { return URIUtils::PathHasParent(path, folder); });
+}
+
+std::string CUtil::GamePlaylistsLocation()
+{
+  const std::string path =
+      CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
+          CSettings::SETTING_SYSTEM_PLAYLISTSPATH);
+  return URIUtils::AddFileToFolder(path, GAME_PLAYLISTS_FOLDER);
 }
 
 void CUtil::DeleteMusicDatabaseDirectoryCache()

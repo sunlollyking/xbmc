@@ -479,7 +479,8 @@ bool CLibraryQuery::AppliesTo(MediaSection section, std::string_view content, bo
     return false;
   }
 
-  if (IsGrouped())
+  // Every games path is asked for as games, whatever it lists
+  if (section != MediaSection::GAMES && IsGrouped())
   {
     const std::string_view groups{section == MediaSection::MUSIC
                                       ? MUSIC::LIBRARY_QUERY::GroupContent(m_group)

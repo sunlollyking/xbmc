@@ -52,7 +52,7 @@ private:
   bool HasContent(std::size_t kind) const;
 
   //! Per kind of content: -1 until known, else whether the library has it
-  mutable std::array<int, 8> m_libraryHas{};
+  mutable std::array<int, 9> m_libraryHas{};
 
   //Count of artists in music library contributing to song by role e.g. composers, conductors etc.
   //For checking visibility of custom nodes for a role.

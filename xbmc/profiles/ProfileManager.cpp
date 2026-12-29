@@ -117,6 +117,7 @@ void CProfileManager::OnSettingsLoaded()
   CDirectory::Create(URIUtils::AddFileToFolder(strDir, CUtil::MUSIC_PLAYLISTS_FOLDER));
   CDirectory::Create(URIUtils::AddFileToFolder(strDir, CUtil::VIDEO_PLAYLISTS_FOLDER));
   CDirectory::Create(URIUtils::AddFileToFolder(strDir, CUtil::MIXED_PLAYLISTS_FOLDER));
+  CDirectory::Create(URIUtils::AddFileToFolder(strDir, CUtil::GAME_PLAYLISTS_FOLDER));
 }
 
 void CProfileManager::OnSettingsSaved() const

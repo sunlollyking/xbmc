@@ -33,7 +33,7 @@ struct MediaTypeInfo
 };
 
 // clang-format off
-constexpr std::array<MediaTypeInfo, 19> MEDIA_TYPES{{
+constexpr std::array<MediaTypeInfo, 22> MEDIA_TYPES{{
     {TYPE::MUSIC,            "music",        "music",                true,  true,    249},
     {TYPE::ARTIST,           "artist",       CONTENT::ARTISTS,       true,  true,    557},
     {TYPE::ALBUM,            "album",        CONTENT::ALBUMS,        true,  true,    558},
@@ -53,6 +53,9 @@ constexpr std::array<MediaTypeInfo, 19> MEDIA_TYPES{{
     {TYPE::ACTOR,            "actor",        CONTENT::ACTORS,        false, false,     0},
     {TYPE::DIRECTOR,         "director",     CONTENT::DIRECTORS,     false, false,     0},
     {TYPE::WRITER,           "writer",       CONTENT::WRITERS,       false, false,     0},
+    {TYPE::GAME,             "game",         "games",                true,  false, 35565},
+    {TYPE::GAME_PLATFORM,    "platform",     "platforms",            true,  true,  35549},
+    {TYPE::GAME_RELEASE,     "release",      "releases",             true,  false, 35570},
 }};
 // clang-format on
 

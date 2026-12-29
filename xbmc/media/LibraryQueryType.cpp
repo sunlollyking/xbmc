@@ -33,7 +33,7 @@ struct Description
 };
 
 // clang-format off
-constexpr std::array<Description, 8> DESCRIPTIONS{{
+constexpr std::array<Description, 9> DESCRIPTIONS{{
     {TYPE::SONGS,        CONTENT::SONGS,       134,   {SONGS},                                      1},
     {TYPE::ALBUMS,       CONTENT::ALBUMS,      132,   {Source{MediaSection::MUSIC, MEDIA::TYPE::ALBUM}},   1},
     {TYPE::ARTISTS,      CONTENT::ARTISTS,     133,   {Source{MediaSection::MUSIC, MEDIA::TYPE::ARTIST}},  1},
@@ -42,6 +42,7 @@ constexpr std::array<Description, 8> DESCRIPTIONS{{
     {TYPE::EPISODES,     CONTENT::EPISODES,    20360, {Source{MediaSection::VIDEO, MEDIA::TYPE::EPISODE}}, 1},
     {TYPE::MUSIC_VIDEOS, CONTENT::MUSICVIDEOS, 20389, {MUSIC_VIDEOS},                               1},
     {TYPE::MIXED,        CONTENT::MIXED,       20395, {SONGS, MUSIC_VIDEOS},                        2},
+    {TYPE::GAMES,        CONTENT::GAMES,       35545, {Source{MediaSection::GAMES, MEDIA::TYPE::GAME}},    1},
 }};
 // clang-format on
 
@@ -60,7 +61,7 @@ struct GroupDescription
 
 // Each group's own name first; "actors" is the performers' other name.
 // clang-format off
-constexpr std::array<GroupDescription, 15> GROUP_DESCRIPTIONS{{
+constexpr std::array<GroupDescription, 17> GROUP_DESCRIPTIONS{{
     {GROUP::DEFAULT,       "",                     571,   false},
     {GROUP::NONE,          "none",                 231,   false},
     {GROUP::SET,           CONTENT::SETS,          20434, true},
@@ -75,6 +76,8 @@ constexpr std::array<GroupDescription, 15> GROUP_DESCRIPTIONS{{
     {GROUP::TAG,           CONTENT::TAGS,          20459, false},
     {GROUP::ORIGINAL_YEAR, "originalyears",        38078, false},
     {GROUP::VIDEO_VERSION, CONTENT::VIDEOVERSIONS, 40000, false},
+    {GROUP::PLATFORM,      "platforms",            35520, false},
+    {GROUP::DEVELOPER,     "developers",           35521, false},
     {GROUP::PERFORMER,     CONTENT::ACTORS,        344,   false},
 }};
 // clang-format on
@@ -145,6 +148,10 @@ std::string_view SaveFolderOf(TYPE type)
   {
     return CUtil::MIXED_PLAYLISTS_FOLDER;
   }
+  if (type == TYPE::GAMES)
+  {
+    return CUtil::GAME_PLAYLISTS_FOLDER;
+  }
   return ListsFrom(type, MediaSection::MUSIC) ? CUtil::MUSIC_PLAYLISTS_FOLDER
                                               : CUtil::VIDEO_PLAYLISTS_FOLDER;
 }
@@ -176,7 +183,7 @@ std::vector<std::string_view> ReferenceFoldersOf(TYPE type)
 
 PLAYLIST::Type PlayListOf(TYPE type)
 {
-  return ListsFrom(type, MediaSection::VIDEO) ? PLAYLIST::Video : PLAYLIST::Audio;
+  return ListsFrom(type, MediaSection::VIDEO) || type == TYPE::GAMES ? PLAYLIST::Video : PLAYLIST::Audio;
 }
 
 bool CanFeedPartyMode(TYPE type)

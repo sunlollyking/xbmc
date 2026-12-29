@@ -13,6 +13,8 @@
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "filesystem/Directory.h"
+#include "games/database/GameDatabase.h"
+#include "games/library/GameLibraryQueue.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
 #include "music/MusicDatabase.h"
@@ -77,6 +79,12 @@ std::optional<bool> HasVideos()
   return Ask<CVideoDatabase>([](CVideoDatabase& db) { return db.HasContent(Content); });
 }
 
+std::optional<bool> HasGames()
+{
+  return Ask<KODI::GAME::CGameDatabase>([](KODI::GAME::CGameDatabase& db)
+                                        { return db.HasContent(); });
+}
+
 //! A kind of content a skin can ask whether the library has, and how that is found out
 struct LibraryContent
 {
@@ -93,6 +101,7 @@ constexpr std::array CONTENTS{
     LibraryContent{LIBRARY_HAS_SINGLES, HasSingles},
     LibraryContent{LIBRARY_HAS_COMPILATIONS, HasCompilations},
     LibraryContent{LIBRARY_HAS_BOXSETS, HasBoxsets},
+    LibraryContent{LIBRARY_HAS_GAMES, HasGames},
 };
 
 //! The kind of content a condition asks about; nullopt for another condition
@@ -233,7 +242,13 @@ bool CLibraryGUIInfo::GetBool(bool& value,
     case LIBRARY_IS_SCANNING:
     {
       value = (CMusicLibraryQueue::GetInstance().IsScanningLibrary() ||
-               CVideoLibraryQueue::GetInstance().IsScanningLibrary());
+               CVideoLibraryQueue::GetInstance().IsScanningLibrary() ||
+               KODI::GAME::CGameLibraryQueue::GetInstance().IsScanningLibrary());
+      return true;
+    }
+    case LIBRARY_IS_SCANNING_GAMES:
+    {
+      value = KODI::GAME::CGameLibraryQueue::GetInstance().IsScanningLibrary();
       return true;
     }
     case LIBRARY_IS_SCANNING_VIDEO:

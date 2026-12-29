@@ -43,6 +43,7 @@ enum class ContentType
   MUSICVIDEOS,
   ALBUMS,
   ARTISTS,
+  GAMES,
   NONE,
 };
 
@@ -77,6 +78,14 @@ public:
    \sa SetPathSettings
    */
   std::string GetPathSettings();
+
+  /*! \brief Get the scraper settings for a particular path in the form of a JSON string
+   Loads the default and user settings (if not already loaded) and returns the user settings in the
+   form of an JSON string. It is used in Python scrapers.
+   \return a string containing the JSON settings
+   \sa SetPathSettings
+   */
+  std::string GetPathSettingsAsJSON();
 
   ContentType Content() const { return m_pathContent; }
   bool RequiresSettings() const { return m_requiressettings; }
@@ -144,14 +153,6 @@ private:
   CScraper(CScraper&&) = delete;
   CScraper& operator=(CScraper&&) = delete;
 
-  /*! \brief Get the scraper settings for a particular path in the form of a JSON string
-   Loads the default and user settings (if not already loaded) and returns the user settings in the
-   form of an JSON string. It is used in Python scrapers.
-   \return a string containing the JSON settings
-   \sa SetPathSettings
-   */
-  std::string GetPathSettingsAsJSON();
-
   //! \brief One of FindMovie's searches, without the result cache in front of it. Without fFirst,
   //! the title is cleaned less.
   std::vector<CScraperUrl> FindMovieUncached(const std::string& movieTitle,
@@ -212,6 +213,8 @@ private:
         return "albums"sv;
       case ARTISTS:
         return "artists"sv;
+      case GAMES:
+        return "games"sv;
       case NONE:
         return "none"sv;
     }

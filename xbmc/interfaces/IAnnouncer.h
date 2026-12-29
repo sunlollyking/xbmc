@@ -27,11 +27,12 @@ enum AnnouncementFlag
   Info = 0x400,
   Sources = 0x800,
   Files = 0x1000,
-  Settings = 0x2000
+  Settings = 0x2000,
+  GameLibrary = 0x4000
 };
 
 const auto ANNOUNCE_ALL =
-    (Player | Playlist | GUI | System | VideoLibrary | AudioLibrary | Application | Input |
+    (Player | Playlist | GUI | System | VideoLibrary | AudioLibrary | GameLibrary | Application | Input |
      ANNOUNCEMENT::PVR | Other | Info | Sources | Files | Settings);
 
 /*!
@@ -56,6 +57,8 @@ inline const char* AnnouncementFlagToString(const AnnouncementFlag& notification
       return "VideoLibrary";
     case AudioLibrary:
       return "AudioLibrary";
+    case GameLibrary:
+      return "GameLibrary";
     case Application:
       return "Application";
     case Input:
@@ -84,6 +87,7 @@ struct SystemEvent;
 struct LibraryEvent;
 struct VideoLibraryEvent;
 struct AudioLibraryEvent;
+struct GameLibraryEvent;
 struct InputEvent;
 struct PVREvent;
 struct InfoEvent;
@@ -111,6 +115,7 @@ public:
   virtual void OnSystemEvent(const SystemEvent& event) {}
   virtual void OnVideoLibraryEvent(const VideoLibraryEvent& event) {}
   virtual void OnAudioLibraryEvent(const AudioLibraryEvent& event) {}
+  virtual void OnGameLibraryEvent(const GameLibraryEvent& event) {}
   virtual void OnInputEvent(const InputEvent& event) {}
   virtual void OnPVREvent(const PVREvent& event) {}
   virtual void OnInfoEvent(const InfoEvent& event) {}
